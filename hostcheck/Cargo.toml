@@ -1,0 +1,13 @@
+# PC run of the Pico benchmark: same cases, same RAM store, same decoder settings.  Checks the
+# results before flashing, and measures the heap the decoder needs (counting allocator).
+[package]
+name = "hostcheck"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+q65bench = { path = "../bench" }
+
+[profile.release]
+opt-level = 3

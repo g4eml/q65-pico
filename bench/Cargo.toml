@@ -1,0 +1,10 @@
+# Shared Q65 decode benchmark: the test cases, an in-flash PCM source, a RAM spill store and the
+# timing log.  Built for the Pico 2 by ../firmware and for the PC by ../hostcheck.
+[package]
+name = "q65bench"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+q65beacon = { path = "../decoder", features = ["alloc"] }

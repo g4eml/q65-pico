@@ -1,0 +1,23 @@
+# Pico 2 (RP2350) firmware: runs the Q65 decode benchmark on stored captures and prints the
+# timings over USB serial.
+[package]
+name = "q65pico-bench"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+q65bench = { path = "../bench" }
+rp235x-hal = { version = "0.4", features = ["rt", "critical-section-impl", "binary-info"] }
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+usb-device = "0.3"
+usbd-serial = "0.2"
+embedded-alloc = "0.7"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 2
+panic = "abort"

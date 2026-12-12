@@ -1,0 +1,6 @@
+# The nightly the radio's Q65 decoder is built with (q65beacon uses nightly-only attributes on Arm).
+[toolchain]
+channel = "nightly-2026-11-17"
+components = ["rust-src"]
+targets = ["thumbv8m.main-none-eabihf"]
+profile = "minimal"
