@@ -101,8 +101,10 @@ pub static CASES: &[Case] = &[
 ];
 
 /// The capture in flash: s16 -> f32 scaled by 1/32768, exactly as the radio app's `cb_pcm_read`.
+/// Counts the samples the decoder reads.
 pub struct PcmI16 {
     bytes: &'static [u8],
+    reads: core::cell::Cell<usize>,
 }
 impl SampleSource for PcmI16 {
     fn len(&self) -> usize {
@@ -111,6 +113,7 @@ impl SampleSource for PcmI16 {
     fn read_block(&self, start: usize, out: &mut [f32]) -> usize {
         let len = self.len();
         let n = if start >= len { 0 } else { out.len().min(len - start) };
+        self.reads.set(self.reads.get() + n);
         for (i, o) in out.iter_mut().enumerate() {
             *o = if i < n {
                 let b = 2 * (start + i);
@@ -169,20 +172,33 @@ impl SpectraStore for RamStore<'_> {
     }
 }
 
-/// Prints each decoder log line as `+<ms> <line>` and polls the platform while the decoder runs.
+/// Bytes kept of one decode's stage log (the longest case writes about 1.3 KB).
+const LOG_BYTES: usize = 4096;
+
+/// Keeps each decoder log line as `+<ms> <line>` in a buffer allocated before the decode (printed
+/// after it, so USB output does not add to the measured time) and polls the platform while the
+/// decoder runs.
 struct TimedLog<'p, P: Platform> {
     p: &'p mut P,
     t0: u64,
     last_idle: u64,
+    last_progress: u64,
     verbose: bool,
+    buf: String,
+    truncated: bool,
 }
 impl<P: Platform> DebugLog for TimedLog<'_, P> {
     fn line(&mut self, s: &str) {
         if self.verbose {
             let us = self.p.now_us() - self.t0;
-            let mut l = String::new();
+            let mut l: heapless_line::Line = heapless_line::Line::new();
             let _ = write!(l, "  +{}.{} {}", us / 1000, (us / 100) % 10, s);
-            self.p.print(&l);
+            if self.buf.len() + l.as_str().len() + 1 <= self.buf.capacity() {
+                self.buf.push_str(l.as_str());
+                self.buf.push('\n');
+            } else {
+                self.truncated = true;
+            }
         }
     }
     fn aborted(&mut self) -> bool {
@@ -191,7 +207,45 @@ impl<P: Platform> DebugLog for TimedLog<'_, P> {
             self.last_idle = now;
             self.p.idle();
         }
+        // a sign of life every 5 s (the stage log is printed after the decode)
+        if now - self.last_progress >= 5_000_000 {
+            self.last_progress = now;
+            let mut l = heapless_line::Line::new();
+            let _ = write!(l, "  ... {} s", (now - self.t0) / 1_000_000);
+            self.p.print(l.as_str());
+        }
         false
+    }
+}
+
+/// A fixed-size line formatter on the stack, so logging allocates nothing during the decode.
+mod heapless_line {
+    pub struct Line {
+        b: [u8; 256],
+        n: usize,
+    }
+    impl Line {
+        pub fn new() -> Self {
+            Self { b: [0; 256], n: 0 }
+        }
+        pub fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.b[..self.n]).unwrap_or("")
+        }
+    }
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            // keep whole characters only (the decoder writes ASCII)
+            for c in s.chars() {
+                let mut t = [0u8; 4];
+                let e = c.encode_utf8(&mut t).as_bytes();
+                if self.n + e.len() > self.b.len() {
+                    return Ok(());
+                }
+                self.b[self.n..self.n + e.len()].copy_from_slice(e);
+                self.n += e.len();
+            }
+            Ok(())
+        }
     }
 }
 
@@ -241,15 +295,46 @@ pub fn run_case<P: Platform>(
         freq_max_hz: c.fmax,
         ..Params::default()
     };
-    let src = PcmI16 { bytes: map(c.pcm) };
+    let src = PcmI16 { bytes: map(c.pcm), reads: core::cell::Cell::new(0) };
     let mut store = RamStore::new(store_buf);
     p.print(&format!("== {}: {} (expect={})", c.name, c.what, c.expect));
+    // flash read speed: one pass through the whole capture as the decoder reads it
+    let probe_us = {
+        let mut blk = [0f32; 256];
+        let t = p.now_us();
+        let mut i = 0;
+        while i < src.len() {
+            src.read_block(i, &mut blk);
+            i += blk.len();
+        }
+        p.now_us() - t
+    };
+    let total = src.len();
+    src.reads.set(0);
+    p.print(&format!(
+        "   capture: {} samples, one pass {} ms ({:.2} us/sample)",
+        total,
+        probe_us / 1000,
+        probe_us as f32 / total as f32
+    ));
+    let mut buf = String::new();
+    if verbose {
+        buf.reserve_exact(LOG_BYTES);
+    }
     let t0 = p.now_us();
-    let res = {
-        let mut log = TimedLog { p: &mut *p, t0, last_idle: t0, verbose };
-        q65beacon::decode(&src, &mut store, &mut log, &params, Mode::BlindThenRank(tpls))
+    let (res, buf, truncated) = {
+        let mut log = TimedLog { p: &mut *p, t0, last_idle: t0, last_progress: t0, verbose, buf, truncated: false };
+        let r = q65beacon::decode(&src, &mut store, &mut log, &params, Mode::BlindThenRank(tpls));
+        (r, log.buf, log.truncated)
     };
     let ms = ((p.now_us() - t0) / 1000) as u32;
+    for l in buf.lines() {
+        p.print(l);
+    }
+    if truncated {
+        p.print("  (stage log truncated)");
+    }
+    drop(buf);
     let out = Outcome {
         ms,
         template: res.as_ref().is_some_and(|d| d.llh > 0.0),
@@ -282,6 +367,13 @@ pub fn run_case<P: Platform>(
         let _ = write!(l, " - STORE TOO SMALL, {} rows dropped, result not valid", out.store_dropped);
     }
     p.print(&l);
+    let reads = src.reads.get();
+    p.print(&format!(
+        "   capture reads: {} samples ({:.1} passes), about {} ms of the time",
+        reads,
+        reads as f32 / total as f32,
+        (reads as u64 * probe_us / total as u64) / 1000
+    ));
     out
 }
 

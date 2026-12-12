@@ -139,9 +139,9 @@ impl Kern for Scalar {
     }
 }
 
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 pub struct Neon;
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 mod neon {
     use super::{Kern, Neon};
     use core::arch::arm::*;
@@ -279,9 +279,9 @@ mod neon {
 }
 
 /// The kernel used by the decoder on this target.
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 pub type Fast = Neon;
-#[cfg(not(target_arch = "arm"))]
+#[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
 pub type Fast = Scalar;
 
 /// Sequential sum of 64 values, exactly `pd.iter().sum()` (the order matters), unrolled.
@@ -589,7 +589,7 @@ pub fn lay_out(intr63: &[f32], intr65: &mut [f32]) {
 
 /// ARM self-test: NEON and scalar kernels must give the same bits.  Returns
 /// `(mismatches, decoded, hash)` over `n` vectors.
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 pub fn selftest(n: u32) -> (u32, u32, u32) {
     let mut ma = alloc::vec![0.0f32; BP_MEM];
     let mut mb = alloc::vec![0.0f32; BP_MEM];

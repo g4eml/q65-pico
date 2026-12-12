@@ -5,11 +5,14 @@
 //! prints the log and timings over USB serial.  Open the serial port in a terminal and press:
 //!   Enter  run every case (log lines for each decoder stage)
 //!   q      run every case, results only
-//!   c      run every case with the captures read through the flash cache (default: uncached, so
-//!          the capture streaming does not evict the decoder's code from the 16 KB XIP cache)
-//! The LED is on while a decode runs; a fast blink means the firmware panicked.
+//!   u      run every case with the captures read through the flash's uncached alias, so streaming
+//!          them does not evict the decoder's code from the 16 KB XIP cache (default: cached)
+//!   any other key: show this menu (the menu is also shown when a terminal that sets DTR opens the port)
+//! The LED flashes briefly every 2 s while idle and is on while the cases run.  A fault or panic is
+//! saved in the watchdog scratch registers and the board restarts; the menu then reports it.
 #![no_std]
 #![no_main]
+#![feature(alloc_error_handler)]
 
 extern crate alloc;
 
@@ -57,21 +60,46 @@ impl Board {
     fn poll(&mut self) {
         self.usb.poll(&mut [&mut self.serial]);
     }
-    /// Write all of `data`, polling USB; gives up after 1 s if the terminal is not reading.
+    /// Write all of `data`, polling USB.  Does not depend on DTR (not every terminal sets it); gives
+    /// up when nothing has been taken for 250 ms (no terminal reading the port).
     fn write_all(&mut self, mut data: &[u8]) {
-        let t0 = self.timer.get_counter().ticks();
+        let mut t0 = self.timer.get_counter().ticks();
         while !data.is_empty() {
             self.poll();
-            if !self.serial.dtr() || self.timer.get_counter().ticks() - t0 > 1_000_000 {
+            if self.usb.state() != UsbDeviceState::Configured
+                || self.timer.get_counter().ticks() - t0 > 250_000
+            {
                 return;
             }
             match self.serial.write(data) {
-                Ok(n) => data = &data[n..],
-                Err(UsbError::WouldBlock) => {}
+                Ok(n) if n > 0 => {
+                    data = &data[n..];
+                    t0 = self.timer.get_counter().ticks();
+                }
+                Ok(_) | Err(UsbError::WouldBlock) => {}
                 Err(_) => return,
             }
         }
         let _ = self.serial.flush();
+    }
+    fn hello(&mut self, sys_mhz: u32) {
+        self.print("");
+        self.print(&alloc::format!("Q65 decode benchmark, RP2350 Cortex-M33 at {} MHz", sys_mhz));
+        self.print("Enter = run all cases with stage log, q = results only, u = captures read uncached");
+        if let Some(f) = last_fault() {
+            self.print(&f);
+        }
+        // CPU check: 1M single-precision multiply-adds in a loop small enough to stay in the cache
+        let t = self.timer.get_counter().ticks();
+        let x = cpu_check(1_000_000);
+        let us = self.timer.get_counter().ticks() - t;
+        self.print(&alloc::format!(
+            "cpu check: 1M float multiply-adds in {} us ({:.1} cycles each at {} MHz; {})",
+            us,
+            us as f32 * sys_mhz as f32 / 1e6,
+            sys_mhz,
+            x
+        ));
     }
     /// Last key pressed in the terminal, if any.
     fn key(&mut self) -> Option<u8> {
@@ -115,6 +143,18 @@ fn set_flush_to_zero() {
         v |= 1 << 24;
         core::arch::asm!("vmsr fpscr, {0}", in(reg) v);
     }
+}
+
+/// A dependent chain of multiply-adds (about 1 + 3 cycles each on the M33 FPU, plus the loop).
+#[inline(never)]
+fn cpu_check(n: u32) -> f32 {
+    let mut acc = 0.0f32;
+    let mut x = 1.000_001f32;
+    for _ in 0..n {
+        acc = core::hint::black_box(acc) * 0.999_999 + x;
+        x += 1e-7;
+    }
+    acc
 }
 
 fn uncached(s: &'static [u8]) -> &'static [u8] {
@@ -178,26 +218,34 @@ fn main() -> ! {
 
     let mut was_open = false;
     loop {
+        // idle heartbeat: a short LED flash every 2 s
+        let now = b.timer.get_counter().ticks();
+        led(now % 2_000_000 < 50_000);
+
         let open = b.serial.dtr();
         if open && !was_open {
-            // the terminal has just opened the port: let it settle, then say hello
+            // a terminal that sets DTR has just opened the port: let it settle, then say hello
             let t0 = b.timer.get_counter().ticks();
             while b.timer.get_counter().ticks() - t0 < 300_000 {
                 b.poll();
             }
-            b.print("");
-            b.print(&alloc::format!("Q65 decode benchmark, RP2350 Cortex-M33 at {} MHz", sys_mhz));
-            b.print("Enter = run all cases with stage log, q = results only, c = captures through the flash cache");
+            b.hello(sys_mhz);
         }
         was_open = open;
         if let Some(k) = b.key() {
             let (verbose, through_cache) = match k {
-                b'\r' | b'\n' => (true, false),
-                b'q' | b'Q' => (false, false),
-                b'c' | b'C' => (true, true),
-                _ => continue,
+                b'\r' | b'\n' => (true, true),
+                b'q' | b'Q' => (false, true),
+                b'u' | b'U' => (true, false),
+                _ => {
+                    // any other key: the menu (for terminals that do not set DTR)
+                    b.hello(sys_mhz);
+                    continue;
+                }
             };
             let map: MapFn = if through_cache { cached } else { uncached };
+            // a new run: forget the previous crash record
+            unsafe { (*hal::pac::WATCHDOG::ptr()).scratch0().write(|w| w.bits(0)) };
             b.print(&alloc::format!(
                 "-- {} MHz, captures read {}",
                 sys_mhz,
@@ -206,20 +254,67 @@ fn main() -> ! {
             led(true);
             q65bench::run_all(&mut b, store, verbose, map);
             led(false);
-            b.print("-- done; Enter / q / c to run again");
+            b.print("-- done; Enter / q / u to run again");
         }
     }
 }
 
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    // fast blink, about 10 Hz at 150 MHz
-    loop {
-        led(true);
-        cortex_m::asm::delay(7_500_000);
-        led(false);
-        cortex_m::asm::delay(7_500_000);
+// ---- crash record: watchdog SCRATCH0..3 survive the restart (4..7 belong to the boot ROM) ----
+
+const FAULT_MAGIC: u32 = 0xFA17_0000;
+const KIND_HARDFAULT: u32 = 1;
+const KIND_PANIC: u32 = 2;
+
+fn save_crash(kind: u32, a: u32, b: u32, c: u32) {
+    let wd = unsafe { &*hal::pac::WATCHDOG::ptr() };
+    wd.scratch0().write(|w| unsafe { w.bits(FAULT_MAGIC | kind) });
+    wd.scratch1().write(|w| unsafe { w.bits(a) });
+    wd.scratch2().write(|w| unsafe { w.bits(b) });
+    wd.scratch3().write(|w| unsafe { w.bits(c) });
+}
+
+/// The crash saved before the last restart, if any (reported with every menu until power-off).
+fn last_fault() -> Option<alloc::string::String> {
+    let wd = unsafe { &*hal::pac::WATCHDOG::ptr() };
+    let m = wd.scratch0().read().bits();
+    if m & 0xFFFF_0000 != FAULT_MAGIC {
+        return None;
     }
+    let (a, b, c) = (wd.scratch1().read().bits(), wd.scratch2().read().bits(), wd.scratch3().read().bits());
+    Some(match m & 0xFFFF {
+        KIND_HARDFAULT => alloc::format!(
+            "!! the last run crashed: HardFault pc=0x{:08x} cfsr=0x{:08x} bfar=0x{:08x}",
+            a, b, c
+        ),
+        KIND_PANIC => alloc::format!("!! the last run crashed: panic at line {} col {} ({})", a, b,
+            if c == 1 { "out of memory" } else { "see the source line" }),
+        _ => alloc::format!("!! the last run crashed (record 0x{:08x})", m),
+    })
+}
+
+fn restart() -> ! {
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
+#[cortex_m_rt::exception]
+unsafe fn HardFault(ef: &cortex_m_rt::ExceptionFrame) -> ! {
+    let cfsr = unsafe { core::ptr::read_volatile(0xE000_ED28 as *const u32) };
+    let bfar = unsafe { core::ptr::read_volatile(0xE000_ED38 as *const u32) };
+    save_crash(KIND_HARDFAULT, ef.pc(), cfsr, bfar);
+    restart()
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    let (line, col) = info.location().map(|l| (l.line(), l.column())).unwrap_or((0, 0));
+    save_crash(KIND_PANIC, line, col, 0);
+    restart()
+}
+
+#[alloc_error_handler]
+fn oom(_l: core::alloc::Layout) -> ! {
+    save_crash(KIND_PANIC, 0, 0, 1);
+    restart()
 }
 
 /// Program metadata for `picotool info`

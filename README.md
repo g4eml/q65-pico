@@ -19,6 +19,24 @@ then the tone-rank match against the `expect=` message if the blind decode fails
 
 The synthetic captures were made with icap-sdk's `apps/q65/host/q65gen`.
 
+## Results
+
+Pico 2 at 150 MHz, 12 Dec 2026. All five decodes give the same results as the PC and the IC-9700.
+
+| Case | Captures read through the cache (default) | Uncached (`u`) | IC-9700 |
+|---|---|---|---|
+| `gb3mhz_30b` | 1920 ms, CQ GB3MHZ JO02 | 1814 ms | 3504 ms |
+| `noise_30b` | 10615 ms, no decode | 10387 ms | about 16 s |
+| `noise_15b` | 9169 ms, no decode | 9427 ms | |
+| `sim_60d` | 3938 ms, CQ G4ABC IO91 | 4456 ms | |
+| `noise_60d` | 13977 ms, no decode | 15029 ms | |
+
+Each sync candidate that fails costs about 1.9 s of belief propagation in every mode, so the four
+candidates of an empty period take about 7.5 s. The spectra take 0.7 s (15 s period), 1.4 s (30 s)
+and 2.8 s (60 s); the template stage 0.1 to 0.4 s per candidate. Reading the capture from flash is
+1 to 2% of the time, and reading it uncached gains nothing overall. Every case finishes well inside
+its period; an empty Q65-15B period uses about 60% of its 15 s.
+
 ## Use
 
 1. Hold BOOTSEL, plug the Pico 2 in, and copy `q65bench.uf2` to the `RP2350` drive.
@@ -26,11 +44,20 @@ The synthetic captures were made with icap-sdk's `apps/q65/host/q65gen`.
 3. Press a key:
    - **Enter**: run every case, with the decoder's stage log (`+ms` since the decode started, as in `Q65DBG.TXT`)
    - **q**: results and times only
-   - **c**: like Enter, but the captures are read through the flash cache. By default they are read
-     through the RP2350's uncached flash alias, so streaming the capture does not evict the decoder's
-     code from the 16 KB XIP cache. Comparing the two shows how much the cache matters.
+   - **u**: like Enter, but the captures are read through the RP2350's uncached flash alias, so
+     streaming them does not evict the decoder's code from the 16 KB XIP cache (by default they are
+     read through the cache). Comparing the two shows how much the cache matters.
+   - any other key: show the menu. It is also shown when a terminal that sets DTR opens the port;
+     with one that does not, press a key to see it.
 
-The LED is on while the cases run. A fast blink means the firmware panicked.
+Each case's stage log is printed after its decode, so the USB output does not add to the time.
+
+The LED flashes briefly every 2 s while idle and stays on while the cases run. If the firmware
+crashes it saves where (in the watchdog scratch registers), restarts, and the menu then shows a
+`!! the last run crashed` line with the code address. The menu also shows a quick CPU check.
+
+During a decode a `... N s` line appears every 5 s. Each case also prints how fast one pass through
+its capture is read from flash, and how much of the decode time went on reading the capture.
 
 ## Layout
 
