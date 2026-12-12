@@ -1,0 +1,24 @@
+# The IC-705/IC-9700 Q65 app's decoder (icap-sdk apps/q65/decoder/q65beacon, see ../README.md),
+# as a plain Rust library: the radio's manifest also builds a C staticlib, which cannot link here.
+[package]
+name = "q65beacon"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "q65beacon"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+mfsk-core = { path = "../mfsk-core", default-features = false, features = ["q65"] }
+num-traits = { version = "0.2", features = ["libm"], default-features = false }
+
+[features]
+default = []
+std = ["mfsk-core/std"]
+alloc = ["mfsk-core/alloc"]
+bare = []
+radio = ["alloc"]
+meter = []

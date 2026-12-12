@@ -7,4 +7,4 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-q65beacon = { path = "../decoder", features = ["alloc"] }
+q65beacon = { path = "../decoder/q65beacon", features = ["alloc"] }

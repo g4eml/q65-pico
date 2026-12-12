@@ -1,6 +1,6 @@
 # q65-pico: Q65 decode benchmark for the Raspberry Pi Pico 2
 
-Measures how long the Q65 decoder from the IC-705/IC-9700 app (`icap-sdk/apps/q65`) takes on an
+Measures how long the Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) takes on an
 RP2350 (Cortex-M33, 150 MHz, single-precision FPU). No ADC or SD card is involved yet: the captures
 are stored in flash, and the output goes over USB serial.
 
@@ -17,7 +17,7 @@ then the tone-rank match against the `expect=` message if the blind decode fails
 | `sim_60d` | synthetic Q65-60D, −18 dB, 1000 Hz | |
 | `noise_60d` | noise only, Q65-60D | |
 
-The synthetic captures were made with `icap-sdk/apps/q65/host/build/q65gen`.
+The synthetic captures were made with icap-sdk's `apps/q65/host/q65gen`.
 
 ## Use
 
@@ -36,11 +36,12 @@ The LED is on while the cases run. A fast blink means the firmware panicked.
 
 | Path | What |
 |---|---|
-| `decoder/` | builds the radio app's decoder from its sources in `../icap-sdk` (not a copy) as a Rust library |
+| `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses; [`decoder/README.md`](decoder/README.md) says where they come from |
 | `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log |
 | `firmware/` | Pico 2 firmware (rp235x-hal, USB serial) |
 | `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
+| `tools/sync-decoder.sh` | refreshes `decoder/` from an icap-sdk checkout |
 | `data/` | the captures: raw s16 mono at 8 kHz |
 
 Memory on the Pico 2: decoder heap 224 KiB (peak measured on the PC: 212.7 KB), spill store
@@ -50,7 +51,7 @@ most of it the captures.
 ## Build
 
 Needs rustup (the pinned nightly and the `thumbv8m.main-none-eabihf` target are installed from
-`rust-toolchain.toml` on first use), with `../icap-sdk` next to this directory.
+`rust-toolchain.toml` on first use) and Python 3. Nothing else: the decoder sources are in `decoder/`.
 
 ```sh
 cd firmware && cargo build --release && cd ..
