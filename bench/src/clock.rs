@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! UTC kept from a free-running microsecond timer.
 //!
-//! A time source (for now the PC over USB serial; later a GPS PPS edge with its NMEA time) calls
+//! A time source (the PC over USB serial, or a GPS PPS edge with its NMEA time) calls
 //! [`Clock::sync`] with "UTC was `utc_us` when the timer read `timer_us`".  Between syncs the clock
 //! runs on the timer, corrected by a rate (ppm) measured from two syncs at least
 //! [`MIN_RATE_INTERVAL_US`] apart, so the board's crystal error does not build up.

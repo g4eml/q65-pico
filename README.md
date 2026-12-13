@@ -112,12 +112,12 @@ more margin.
 
 ### Time
 
-Until a GPS is fitted the PC's clock (keep it synchronised) is the time source. The Pico keeps UTC
+Without a GPS (see *GPS* under the receiver) the PC's clock (keep it synchronised) is the time source. The Pico keeps UTC
 from its microsecond timer (`bench/src/clock.rs`): a sync says "UTC was U when the timer read T", and
 two syncs a minute or more apart also measure the timer's rate error, which is then corrected. Over
 USB the PC sends `s`, the Pico answers `TICK <timer_us> <utc_us>` at once, and the PC takes the timer
 as read at the middle of the fastest of eight round trips, then sends `t<utc_us> <timer_us>`. `t`
-alone shows the Pico's time. A GPS will make the same sync call from its PPS edge and NMEA time.
+alone shows the Pico's time. The receiver's GPS makes the same sync call from its PPS edge and NMEA time.
 
 ```
 powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COM25           # offset from the PC
@@ -134,8 +134,8 @@ All 7 transmitted periods recorded under Pico timing decoded (nothing dropped, 9
 
 Captures every T/R period from the ADC (same input, filters and front end as `q65capture.uf2`),
 keeps the audio on an SD card, and decodes it on the Pico with the radio app's settings: a blind
-decode, then the tone-rank match of up to three expected messages. The time comes from the PC for
-now (*Time* above); a GPS later.
+decode, then the tone-rank match of up to three expected messages. The time comes from a GPS
+(*GPS* below) or from the PC (*Time* above).
 
 SD card on SPI1: SCK GPIO10, the card's DI (MOSI) GPIO11, the card's DO (MISO) GPIO12 (pulled up),
 CS GPIO22. FAT16 or FAT32, with or without a partition table (Windows formats small cards without
@@ -158,8 +158,26 @@ last capture as `DATA` / `END` for checking on the PC; `h` halts).
 The settings (mode, search range, expected messages, input, auto start) are kept in the last 4 KiB
 sector of flash and saved whenever they change (only if they differ; they apply from the next
 period). After `g` the receiver starts by itself at every power-up, as soon as the SD card is ready
-and it has the time: there is no battery clock, so for now that is the first sync from the PC
-(`q65time.ps1 -Sync` is enough), later the GPS. `h` stops it and turns the auto start off.
+and it has the time: there is no battery clock, so that is the GPS's first sync (a fix with PPS)
+or the first sync from the PC (`q65time.ps1 -Sync` is enough). `h` stops it and turns the auto start
+off.
+
+### GPS
+
+NMEA on UART1: the GPS's TX to GPIO5 (GPIO4 is the Pico's TX, set up but unused); PPS to GPIO3.
+The firmware finds the baud rate itself (9600, 38400, 115200, 4800, 57600, 3 s each until lines
+pass their checksum). A rising edge on GPIO3 notes the timer in the highest-priority interrupt. An
+RMC sentence (any talker) with status `A` naming second T sets the clock to "T at the last PPS
+edge", provided that edge came within the last second and one second (±1 ms) after the edge of the
+previous RMC; this happens every second, and the timer's rate is measured from it every minute.
+The GPS line of `i` (and of the menu) shows the baud rate, lines and checksum failures, fix, PPS
+edges, the last sync and its correction in µs, and the rate. While the GPS has set the clock in the
+last 5 s, a sync from the PC is refused (`SYNC ignored: the GPS has the time`); without a fix the PC
+can set it again. This assumes the module sends the RMC for a second after that second's PPS edge,
+as most do: one that sends it before would put the clock, and DT, out by exactly 1 s.
+
+Tested without a GPS so far (13 Dec 2026): the baud search cycles, no false PPS edges, PC sync
+unaffected.
 
 Each period gives one line:
 
@@ -192,9 +210,9 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 | Path | What |
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses; [`decoder/README.md`](decoder/README.md) says where they come from |
-| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock |
-| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card) |
-| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files |
+| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser |
+| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS) |
+| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `gps` tests the NMEA parser |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
 | `tools/q65capture.ps1` | Windows script: records Q65 periods from the capture firmware as WAV files |

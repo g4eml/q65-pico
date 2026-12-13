@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod clock;
 pub mod dsp;
+pub mod gps;
 
 pub use q65beacon::{Decoded, SampleSource, SpectraStore};
 

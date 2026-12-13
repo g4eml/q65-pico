@@ -52,7 +52,7 @@ use core::cell::Cell;
 use core::fmt::Write as _;
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::sdcard::spi::AcquireOpts;
@@ -63,6 +63,7 @@ use hal::pac::interrupt;
 use hal::Clock as _;
 use q65bench::clock::{hms, next_boundary, Clock as UtcClock};
 use q65bench::dsp::{to_s16, Decimator, Level, FS_IN, FS_OUT};
+use q65bench::gps::{checksum_ok, parse_rmc};
 use q65bench::{codeword, decode_rx, Platform, RxConfig};
 use q65bench::{SampleSource, SpectraStore};
 use rp235x_hal as hal;
@@ -160,6 +161,7 @@ struct Rx {
     isr_max_us: u32,
     isr_count: u32,
     level: Option<Level>,
+    gps: Gps,
 }
 
 static mut RX: MaybeUninit<Rx> = MaybeUninit::uninit();
@@ -226,6 +228,7 @@ impl Rx {
             self.late += 1;
         }
         self.settle();
+        self.gps.tick(t_wr);
         // arm for the next boundary at least 100 ms away, once the last capture is fully queued
         if self.period > 0 && matches!(self.state, RecState::Idle) && self.owed == 0 && self.end_pending.is_none() {
             if let Some(now_utc) = self.clock.utc_us(t_wr) {
@@ -284,6 +287,213 @@ impl Rx {
         }
         self.isr_max_us = self.isr_max_us.max((timer_us() - t_wr) as u32);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPS time: NMEA on UART1 (GPIO4 TX to the GPS, GPIO5 RX from it) and PPS on GPIO3.
+//
+// The PPS interrupt (highest priority) notes the timer at each rising edge.  The UART interrupt,
+// at the timer interrupt's priority so the two never run at once, collects NMEA lines; an RMC
+// line with status A that names second T, arriving after the edge that started T and one second
+// after the edge that started T-1, syncs the clock: UTC was T at that edge.
+
+const GPS_BAUDS: [u32; 5] = [9600, 38400, 115200, 4800, 57600];
+/// Try the next baud rate after this long without a line that passes its checksum.
+const GPS_BAUD_WAIT_US: u64 = 3_000_000;
+/// While the GPS synced the clock this recently, syncs from the PC are refused.
+const GPS_HOLD_US: u64 = 5_000_000;
+const GPS_LINE: usize = 100;
+
+/// Low 32 bits of the timer at the last PPS edge, and the number of edges.
+static PPS_T: AtomicU32 = AtomicU32::new(0);
+static PPS_N: AtomicU32 = AtomicU32::new(0);
+
+struct Gps {
+    baud: usize,
+    baud_since: u64,
+    /// Timer at the last line that passed its checksum (0: none at this baud yet).
+    good_at: u64,
+    lines: u32,
+    bad: u32,
+    rmc: u32,
+    /// Status of the last RMC line (A = fix).
+    fix: bool,
+    buf: [u8; GPS_LINE],
+    n: usize,
+    /// The last RMC with a fix: its second and the PPS edge (timer us) and edge count it went with.
+    prev: Option<(i64, u64, u32)>,
+    syncs: u32,
+    /// Timer at the edge of the last sync (0: never).
+    sync_at: u64,
+    /// Clock error the last sync corrected (None: the first sync).
+    last_err: Option<i64>,
+    /// Largest correction since the clock rate was measured, us.
+    worst_err: i64,
+}
+
+fn uart1() -> &'static hal::pac::uart0::RegisterBlock {
+    unsafe { &*hal::pac::UART1::ptr() }
+}
+
+/// UART1 8N1 at `baud`, receive and receive-timeout interrupts on.
+fn gps_set_baud(baud: u32, clk_hz: u32) {
+    let u = uart1();
+    u.uartcr().write(|w| unsafe { w.bits(0) });
+    let div = (8 * clk_hz as u64 / baud as u64) as u32;
+    let (ibrd, fbrd) = match div >> 7 {
+        0 => (1, 0),
+        i if i >= 65535 => (65535, 0),
+        i => (i, (div & 0x7f).div_ceil(2)),
+    };
+    u.uartibrd().write(|w| unsafe { w.bits(ibrd) });
+    u.uartfbrd().write(|w| unsafe { w.bits(fbrd) });
+    // 8 bits, FIFOs on (this write also latches the divisors)
+    u.uartlcr_h().write(|w| unsafe { w.bits(0x70) });
+    u.uarticr().write(|w| unsafe { w.bits(0x7ff) });
+    u.uartimsc().write(|w| unsafe { w.bits(1 << 4 | 1 << 6) }); // RXIM, RTIM
+    u.uartcr().write(|w| unsafe { w.bits(1 | 1 << 8 | 1 << 9) }); // UARTEN, TXE, RXE
+}
+
+/// The timer at the last PPS edge (from its low 32 bits; edges are a second apart), and the count.
+fn pps_edge(now: u64) -> (u64, u32) {
+    let n = PPS_N.load(Ordering::Acquire);
+    let lo = PPS_T.load(Ordering::Acquire);
+    (now.wrapping_sub((now as u32).wrapping_sub(lo) as u64), n)
+}
+
+static mut GPS_CLK_HZ: u32 = 0;
+
+impl Gps {
+    fn new(now: u64) -> Self {
+        Gps {
+            baud: 0,
+            baud_since: now,
+            good_at: 0,
+            lines: 0,
+            bad: 0,
+            rmc: 0,
+            fix: false,
+            buf: [0; GPS_LINE],
+            n: GPS_LINE + 1,
+            prev: None,
+            syncs: 0,
+            sync_at: 0,
+            last_err: None,
+            worst_err: 0,
+        }
+    }
+
+    /// From the timer interrupt: hunt for the baud rate while no good lines arrive.
+    fn tick(&mut self, now: u64) {
+        let quiet = now.saturating_sub(self.good_at.max(self.baud_since)) > GPS_BAUD_WAIT_US;
+        if quiet {
+            self.baud = (self.baud + 1) % GPS_BAUDS.len();
+            self.baud_since = now;
+            self.good_at = 0;
+            self.n = GPS_LINE + 1;
+            self.prev = None;
+            gps_set_baud(GPS_BAUDS[self.baud], unsafe { GPS_CLK_HZ });
+        }
+    }
+
+    fn has_time(&self, now: u64) -> bool {
+        self.sync_at != 0 && now.saturating_sub(self.sync_at) < GPS_HOLD_US
+    }
+}
+
+impl Rx {
+    /// From the UART interrupt: take the received bytes, act on complete lines.
+    fn gps_rx(&mut self) {
+        let u = uart1();
+        u.uarticr().write(|w| unsafe { w.bits(0x7ff) });
+        while u.uartfr().read().bits() & (1 << 4) == 0 {
+            let d = u.uartdr().read().bits();
+            let c = d as u8;
+            let g = &mut self.gps;
+            if d & 0xf00 != 0 {
+                // framing / parity / break / overrun: drop the line
+                g.n = GPS_LINE + 1;
+                continue;
+            }
+            if c == b'$' {
+                g.n = 0;
+            }
+            if c == b'\r' || c == b'\n' {
+                if g.n > 0 && g.n <= GPS_LINE {
+                    self.gps_line();
+                }
+                self.gps.n = GPS_LINE + 1;
+                continue;
+            }
+            if g.n < GPS_LINE {
+                g.buf[g.n] = c;
+                g.n += 1;
+            } else {
+                g.n = GPS_LINE + 1;
+            }
+        }
+    }
+
+    fn gps_line(&mut self) {
+        let now = timer_us();
+        let g = &mut self.gps;
+        let line = &g.buf[..g.n];
+        if !checksum_ok(line) {
+            g.bad += 1;
+            return;
+        }
+        g.lines += 1;
+        g.good_at = now;
+        let Some(r) = parse_rmc(line) else { return };
+        g.rmc += 1;
+        g.fix = r.valid;
+        if !r.valid || r.frac_ms != 0 {
+            g.prev = None;
+            return;
+        }
+        let (edge, n) = pps_edge(now);
+        // the edge that started this second: within the last second, and new
+        let fresh = n > 0 && now - edge < 1_000_000 && g.prev.is_none_or(|p| p.2 != n);
+        if !fresh {
+            g.prev = None;
+            return;
+        }
+        let ok = matches!(g.prev, Some((s, e, _)) if s + 1 == r.utc_s && edge.wrapping_sub(e).abs_diff(1_000_000) < 1000);
+        g.prev = Some((r.utc_s, edge, n));
+        if !ok {
+            return;
+        }
+        let rep = self.clock.sync(r.utc_s * 1_000_000, edge);
+        let g = &mut self.gps;
+        g.syncs += 1;
+        g.sync_at = edge;
+        g.last_err = rep.error_us;
+        if rep.rate_updated {
+            g.worst_err = 0;
+        }
+        if let Some(e) = rep.error_us {
+            g.worst_err = g.worst_err.max(e.abs());
+        }
+        // a clock that moved noticeably: arm again against the corrected one
+        if rep.error_us.is_none_or(|e| e.abs() > 1000) && matches!(self.state, RecState::Armed { .. }) {
+            self.state = RecState::Idle;
+        }
+    }
+}
+
+#[interrupt]
+fn UART1_IRQ() {
+    unsafe { (*addr_of_mut!(RX)).assume_init_mut() }.gps_rx();
+}
+
+/// PPS rising edge on GPIO3.
+#[interrupt]
+fn IO_IRQ_BANK0() {
+    let t = unsafe { &*hal::pac::TIMER0::ptr() }.timerawl().read().bits();
+    let io = unsafe { &*hal::pac::IO_BANK0::ptr() };
+    io.intr(0).write(|w| unsafe { w.bits(1 << 15) }); // GPIO3 EDGE_HIGH
+    PPS_T.store(t, Ordering::Release);
+    PPS_N.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Run `f` on the signal-path state with the timer interrupt held off.
@@ -1135,11 +1345,12 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
         if st.expect.is_empty() { String::from("-") } else { st.expect.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(" / ") }
     ));
     b.print(&format!("  SD card: {}", sd_msg));
+    b.print(&gps_status(timer_us()));
     b.print("  m30B  mode (period 15/30/60, submode A-E)     f600 1800  search range, Hz");
     b.print("  xCQ GB3MHZ JO02  add an expected message (x alone clears)");
     b.print("  g     go: decode every period, now and from every power-up once the clock is set");
     b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
-    b.print("  s / t<utc_us> <timer_us> / t   clock (q65time.ps1 -Sync sets it)");
+    b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
     b.print("  i  status    d  send the last capture    l  level meter    a0/a1/a2  input GPIO26/27/28");
     if let Some(f) = last_fault() {
         b.print(&f);
@@ -1163,6 +1374,7 @@ fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
         None => s.push_str("clock not synced"),
     }
     b.print(&s);
+    b.print(&gps_status(now));
     let w = wr();
     b.print(&format!(
         "   SD card: {}; longest block write {:.1} ms; errors {}{}",
@@ -1187,6 +1399,42 @@ fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
         used,
         avail
     ));
+}
+
+fn gps_status(now: u64) -> String {
+    let (g, ppm) = with_rx(|r| {
+        let g = &r.gps;
+        (
+            (GPS_BAUDS[g.baud], g.good_at != 0, g.lines, g.bad, g.rmc, g.fix, g.syncs, g.sync_at, g.last_err, g.worst_err),
+            r.clock.ppm(),
+        )
+    });
+    let (baud, locked, lines, bad, rmc, fix, syncs, sync_at, last_err, worst) = g;
+    let (edge, pps) = pps_edge(now);
+    let mut s = String::from("   GPS: ");
+    if !locked && lines == 0 {
+        let _ = write!(s, "no NMEA yet (trying {} baud)", baud);
+    } else {
+        let _ = write!(s, "{} baud, {} lines ({} bad), {} RMC, {}", baud, lines, bad, rmc, if fix { "fix" } else { "NO FIX" });
+    }
+    let _ = write!(s, "; PPS {} edges", pps);
+    if pps > 0 {
+        let _ = write!(s, " (last {:.1} s ago)", now.saturating_sub(edge) as f32 / 1e6);
+    }
+    if syncs > 0 {
+        let _ = write!(
+            s,
+            "; {} syncs, last {:.1} s ago, corrected {} us (worst {} us), rate {:+.3} ppm",
+            syncs,
+            now.saturating_sub(sync_at) as f32 / 1e6,
+            last_err.map_or(String::from("-"), |e| format!("{}", e)),
+            worst,
+            ppm
+        );
+    } else {
+        s.push_str("; not syncing the clock");
+    }
+    s
 }
 
 /// The line for one decoded period.
@@ -1321,7 +1569,31 @@ fn main() -> ! {
             isr_max_us: 0,
             isr_count: 0,
             level: None,
+            gps: Gps::new(timer_us()),
         });
+    }
+    // GPS: UART1 on GPIO4 (TX) / GPIO5 (RX), PPS on GPIO3
+    let _gps_tx = pins.gpio4.into_function::<hal::gpio::FunctionUart>();
+    let _gps_rx = pins.gpio5.into_pull_up_input().into_function::<hal::gpio::FunctionUart>();
+    let _pps = pins.gpio3.into_pull_down_input();
+    pac.RESETS.reset().modify(|_, w| w.uart1().clear_bit());
+    while pac.RESETS.reset_done().read().uart1().bit_is_clear() {}
+    unsafe { GPS_CLK_HZ = peri_hz };
+    gps_set_baud(GPS_BAUDS[0], peri_hz);
+    {
+        let io = unsafe { &*hal::pac::IO_BANK0::ptr() };
+        io.intr(0).write(|w| unsafe { w.bits(1 << 15) });
+        io.proc0_inte(0).modify(|r, w| unsafe { w.bits(r.bits() | 1 << 15) });
+    }
+    // PPS first (its timestamp is what matters); the timer and the UART share a level, so they
+    // never interrupt each other and both may use RX
+    unsafe {
+        let mut cp = cortex_m::Peripherals::steal();
+        cp.NVIC.set_priority(hal::pac::Interrupt::IO_IRQ_BANK0, 0x00);
+        cp.NVIC.set_priority(hal::pac::Interrupt::TIMER0_IRQ_0, 0x80);
+        cp.NVIC.set_priority(hal::pac::Interrupt::UART1_IRQ, 0x80);
+        cortex_m::peripheral::NVIC::unmask(hal::pac::Interrupt::IO_IRQ_BANK0);
+        cortex_m::peripheral::NVIC::unmask(hal::pac::Interrupt::UART1_IRQ);
     }
     // the signal path: TIMER0 alarm 0 every 2 ms
     {
@@ -1388,7 +1660,7 @@ fn main() -> ! {
                 b.print(&format!("-- auto start: decoding every Q65-{} period", st.mode()));
             } else if !said_waiting {
                 said_waiting = true;
-                b.print("-- auto start: waiting for the time (q65time.ps1 -Sync or q65rx.ps1 now, a GPS later)");
+                b.print("-- auto start: waiting for the time (GPS fix with PPS, or q65time.ps1 -Sync)");
             }
         }
 
@@ -1482,6 +1754,9 @@ fn main() -> ! {
                             None => String::from("TIME - (not synced)"),
                         });
                     }
+                    (Some(Ok(_)), Some(Ok(_))) if with_rx(|r| r.gps.has_time(t_rx)) => {
+                        b.print("SYNC ignored: the GPS has the time");
+                    }
                     (Some(Ok(u)), Some(Ok(t))) if t >= 0 && (t as u64) <= t_rx => {
                         let r = with_rx(|r| {
                             let rep = r.clock.sync(u, t as u64);
@@ -1550,7 +1825,7 @@ fn main() -> ! {
                     b.print(&format!("-- auto start on; waiting for the SD card: {}", sd_msg));
                 } else if !with_rx(|r| r.clock.is_synced()) {
                     said_waiting = true;
-                    b.print("-- auto start on; waiting for the time (q65time.ps1 -Sync, or s then t<utc_us> <timer_us>)");
+                    b.print("-- auto start on; waiting for the time (GPS fix with PPS, or q65time.ps1 -Sync)");
                 } else {
                     let p = st.period;
                     with_rx(|r| r.period = p);

@@ -42,6 +42,7 @@ fn main() {
         Some("clock") => clock_test(),
         Some("decode") => decode_files(&args[2..]),
         Some("rx") => rx_files(&args[2..]),
+        Some("gps") => gps_test(),
         _ => bench(args.iter().any(|a| a == "-v")),
     }
 }
@@ -153,6 +154,35 @@ fn rx_files(args: &[String]) {
         }
     }
     println!("== {} of {} decoded", decoded, files.len());
+}
+
+/// NMEA RMC parsing (GPS time).
+fn gps_test() {
+    use q65bench::gps::{checksum_ok, days_from_civil, parse_rmc, Rmc};
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        println!("   {} {}", if good { "ok  " } else { "FAIL" }, what);
+        ok &= good;
+    };
+    // the classic example: 23 Mar 1994 12:35:19 UTC = 764426119
+    let r = parse_rmc(b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n");
+    check("GPRMC example", r == Some(Rmc { utc_s: 764_426_119, frac_ms: 0, valid: true }));
+    // u-blox style, GN talker, fractional seconds, no fix
+    let line = "GNRMC,182001.00,V,,,,,,,131226,,,N";
+    let cs = line.bytes().fold(0u8, |a, c| a ^ c);
+    let s = format!("${}*{:02X}", line, cs);
+    let r = parse_rmc(s.as_bytes());
+    check(&format!("{} -> {:?}", s, r), r == Some(Rmc { utc_s: 1_797_186_001, frac_ms: 0, valid: false }));
+    let line = "GPRMC,235959.250,A,5130.0,N,00007.0,W,0.0,0.0,311226,,,A";
+    let cs = line.bytes().fold(0u8, |a, c| a ^ c);
+    let r = parse_rmc(format!("${}*{:02x}", line, cs).as_bytes());
+    check("fraction .250, lower-case checksum", r.map(|r| (r.frac_ms, r.utc_s)) == Some((250, 1_798_761_599)));
+    check("bad checksum refused", parse_rmc(b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6B").is_none());
+    check("GGA ignored", parse_rmc(b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47").is_none());
+    check("checksum_ok on GGA", checksum_ok(b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47"));
+    check("no time refused", parse_rmc(b"$GPRMC,,V,,,,,,,,,,N*53").is_none());
+    check("days_from_civil(2026,12,13)", days_from_civil(2026, 12, 13) * 86_400 == 1_797_120_000);
+    println!("== {}", if ok { "all ok" } else { "FAILURES" });
 }
 
 /// The sample bytes of an 8 kHz mono 16-bit PCM WAV.
