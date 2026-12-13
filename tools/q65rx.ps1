@@ -101,7 +101,7 @@ try {
     Send-Cmd $sp "g" "-- decoding"
 
     $period = [int]$Mode.Substring(0, 2)
-    $sp.ReadTimeout = ($period + 30) * 1000
+    $sp.ReadTimeout = ($period * 2 + 30) * 1000   # capture, then the decode
     $n = 0
     while ($Count -eq 0 -or $n -lt $Count) {
         $line = $sp.ReadLine().TrimEnd("`r")

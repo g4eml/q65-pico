@@ -12,12 +12,14 @@ extern crate alloc;
 pub mod clock;
 pub mod dsp;
 
+pub use q65beacon::{Decoded, SampleSource, SpectraStore};
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use q65beacon::mfsk_core as mc;
-use q65beacon::{DebugLog, Mode, Params, SampleSource, SpectraStore};
+use q65beacon::{DebugLog, Mode, Params};
 
 /// What the benchmark needs from the board (or the PC).
 pub trait Platform {
@@ -423,8 +425,6 @@ pub struct RxResult {
     /// The decode came from the tone-rank match, not the blind decode.
     pub template: bool,
     pub ms: u32,
-    pub store_bytes: usize,
-    pub store_dropped: usize,
 }
 
 /// Polls the platform while the decoder runs; keeps no log.
@@ -444,8 +444,8 @@ impl<P: Platform> DebugLog for QuietLog<'_, P> {
     }
 }
 
-/// Decode one period: `pcm` is 8 kHz s16 little-endian starting at the period boundary.
-pub fn decode_rx<P: Platform>(p: &mut P, pcm: &'static [u8], cfg: &RxConfig, store_buf: &mut [f32]) -> RxResult {
+/// Decode one period: `src` is 8 kHz audio starting at the period boundary; `store` the spill store.
+pub fn decode_rx<P: Platform, S: SampleSource, T: SpectraStore>(p: &mut P, src: &S, store: &mut T, cfg: &RxConfig) -> RxResult {
     let params = Params {
         period_s: cfg.period_s,
         submode: cfg.submode,
@@ -455,19 +455,11 @@ pub fn decode_rx<P: Platform>(p: &mut P, pcm: &'static [u8], cfg: &RxConfig, sto
         freq_max_hz: cfg.fmax,
         ..Params::default()
     };
-    let src = PcmI16::new(pcm);
-    let mut store = RamStore::new(store_buf);
     let t0 = p.now_us();
     let decoded = {
         let mut log = QuietLog { p: &mut *p, last_idle: t0 };
-        q65beacon::decode(&src, &mut store, &mut log, &params, Mode::BlindThenRank(&cfg.expect))
+        q65beacon::decode(src, store, &mut log, &params, Mode::BlindThenRank(&cfg.expect))
     };
     let ms = ((p.now_us() - t0) / 1000) as u32;
-    RxResult {
-        template: decoded.as_ref().is_some_and(|d| d.llh > 0.0),
-        decoded,
-        ms,
-        store_bytes: store.peak * 4,
-        store_dropped: store.dropped,
-    }
+    RxResult { template: decoded.as_ref().is_some_and(|d| d.llh > 0.0), decoded, ms }
 }

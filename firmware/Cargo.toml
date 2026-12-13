@@ -15,6 +15,8 @@ usb-device = "0.3"
 usbd-serial = "0.2"
 embedded-alloc = "0.7"
 embedded-hal = "1.0"
+embedded-sdmmc = { version = "0.10", default-features = false }
+embedded-hal-bus = "0.3"
 
 [profile.release]
 opt-level = 3

@@ -5,7 +5,7 @@ The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (
 
 - `q65bench.uf2`: how long decodes take, on captures stored in flash (below);
 - `q65capture.uf2`: audio from the ADC, sent to the PC as WAV files ([Audio capture](#audio-capture-q65captureuf2));
-- `q65rx.uf2`: the receiver: captures and decodes every period on the board ([Receiver](#receiver-q65rxuf2)).
+- `q65rx.uf2`: the receiver: captures every period to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2)).
 
 ## Cases
 
@@ -132,9 +132,18 @@ All 7 transmitted periods recorded under Pico timing decoded (nothing dropped, 9
 
 ## Receiver (`q65rx.uf2`)
 
-Captures every T/R period from the ADC (same input, filters and front end as `q65capture.uf2`) and
-decodes it on the Pico with the radio app's settings: a blind decode, then the tone-rank match of
-up to three expected messages. The time comes from the PC for now (*Time* above); a GPS later.
+Captures every T/R period from the ADC (same input, filters and front end as `q65capture.uf2`),
+keeps the audio on an SD card, and decodes it on the Pico with the radio app's settings: a blind
+decode, then the tone-rank match of up to three expected messages. The time comes from the PC for
+now (*Time* above); a GPS later.
+
+SD card on SPI1: SCK GPIO10, the card's DI (MOSI) GPIO11, the card's DO (MISO) GPIO12 (pulled up),
+CS GPIO22. FAT16 or FAT32, with or without a partition table (Windows formats small cards without
+one). At start the firmware picks the fastest SPI clock that reads block 0 the same as at 400 kHz
+(25 MHz failed on the test board, 18 MHz works), checks a written block reads back, and makes two
+files the first time: `Q65AUDIO.PCM` (3.6 MB: 4 slots of up to 58 s of 8 kHz s16 audio, readable on
+a PC as raw PCM) and `Q65SPEC.TMP` (512 KB: the decoder's spill store, as on the radio). Other
+files are left alone.
 
 ```
 powershell -ExecutionPolicy Bypass -File q65rx.ps1 -Port COM28 -Adc 2 -Mode 30B -Expect "CQ GB3MHZ JO02"
@@ -147,26 +156,28 @@ menu; `i` the status; `d` sends the last capture as `DATA` / `END` for checking 
 gives one line:
 
 ```
-RX 17:21:00 Q65-30B  CQ GB3MHZ JO02  1057 Hz  dt 1.42 s  snr 5.2 dB  [2.2 s]
-RX 17:21:30 Q65-30B  no decode  [11.6 s]
+RX 17:58:00 Q65-30B  CQ GB3MHZ JO02  1063 Hz  dt 1.26 s  snr 5.2 dB  [3.2 s]
+RX 17:58:30 Q65-30B  no decode  [14.0 s]
 ```
 
-`[..]` is the decode time; `(T)` marks a tone-rank match, and audio gaps or clipping are flagged.
+`[..]` is the decode time; `(T)` marks a tone-rank match, and audio gaps or clipping are flagged. DT
+is counted as WSJT-X and the radio app count it, from the TX start (0.5 s into a 15 or 30 s period,
+1 s into a 60 s one).
 
-How it fits: RAM holds the decoder (heap 220 KiB, spill store 224 KiB, about 50 KB of stack) and a
-16 KiB DMA ring at the top of RAM. The capture of a period (448 KB for 30 s) does not fit, so a 2 ms
-timer interrupt filters the ADC samples and writes each period into one of the flash slots between
-1 MiB and 4 MiB (6 slots for 30 s periods, 3 for 60 s), a 4 KiB sector at a time: the erase and
-program run from RAM through the boot ROM's flash functions while the decoder waits (a sector takes
-about 46 ms; the ring covers 85 ms). The main loop decodes a finished slot while the next period is
-captured into another. Flash wear: at 30 s periods each sector is rewritten about every 3 minutes,
-about 270 days of continuous use for the flash's rated 100 000 cycles; an SD card would remove the
-limit.
+How it fits: RAM holds the decoder's heap (220 KiB), a 160 KiB audio queue, the 16 KiB DMA ring at
+the top of RAM and the stack. A 2 ms timer interrupt filters the ADC samples and, from each UTC
+period boundary, puts the period's audio in the queue; only the main code touches the card. It
+moves the queue into a slot of `Q65AUDIO.PCM` (through the FAT code) between decoder steps and
+whenever the decoder calls back, and decodes each finished slot while the next period is queued and
+written. The queue holds 10 s, far more than the decoder's longest stretch without a callback (a
+belief-propagation run, about 1.9 s) plus the card's own write delays. The decoder reads the audio,
+and reads and writes its spill rows, with multi-block transfers straight to the card: at start the
+firmware maps where the two (pre-made) files lie on the card.
 
-First test (13 Dec 2026, simulated GB3MHZ Q65-30B through the IC-9700 into GPIO28): every
-transmitted period decoded on the Pico (4 of 4, blind), the empty ones gave no decode; decode
-times 2.2 s with a signal and 11.1 to 11.6 s without (the benchmark's 1.9 and 10.6 s plus the flash
-writes); longest flash write 45.8 ms, no audio gaps, stack peak 5.9 KB.
+Test (13 Dec 2026, simulated GB3MHZ Q65-30B through the IC-9700 into GPIO28, 128 MB card at 18 MHz):
+every transmitted period decoded (4 of 4, blind), the empty ones gave no decode; decode times
+3.2 s with a signal and 13.7 to 14.0 s without (from flash, before the SD card: 2.2 and 11.5 s);
+longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack peak 33 KB.
 
 ## Layout
 
@@ -174,7 +185,7 @@ writes); longest flash write 45.8 ms, no audio gaps, stack peak 5.9 KB.
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses; [`decoder/README.md`](decoder/README.md) says where they come from |
 | `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock |
-| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver |
+| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card) |
 | `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |

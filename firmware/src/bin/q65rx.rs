@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Q65 receiver for the Raspberry Pi Pico 2: captures every T/R period from the ADC and decodes it
-//! on the board with the radio app's decoder.
+//! on the board with the radio app's decoder, keeping the audio on an SD card.
 //!
 //! Audio: an ADC input (GPIO26..28) sampled at 96 kHz by DMA into a ring, filtered and decimated to
 //! 8 kHz 16-bit in a 2 ms timer interrupt (`q65bench::dsp`).  At each UTC period boundary the
-//! interrupt starts writing `period - 2` s of audio into a slot of flash (4 KiB sectors erased and
-//! programmed from RAM while the decoder waits); when the slot is full the main loop decodes it
-//! (`q65bench::decode_rx`, blind then the tone-rank match of the `expect` messages) while the next
-//! period is captured into another slot.  RAM holds the decoder (heap, spill store); the captures
-//! are too big for it.
+//! interrupt starts putting `period - 2` s of audio into a RAM queue; the main code moves the queue
+//! to a slot of `Q65AUDIO.PCM` on the SD card, and decodes each finished slot (`q65bench::decode_rx`,
+//! blind then the tone-rank match of the `expect` messages) while the next period is queued and
+//! written.  The decoder's spill store is `Q65SPEC.TMP` on the card, as on the radio.  Only the main
+//! code touches the card: it empties the queue between decoder steps and whenever the decoder calls
+//! back (every few ms, except during a belief-propagation run of about 1.9 s, which the 10 s queue
+//! covers along with the card's own write delays).
+//!
+//! SD card on SPI1: SCK GPIO10, card's DI (MOSI) GPIO11, card's DO (MISO) GPIO12, CS GPIO22.  FAT16
+//! or FAT32, first partition; the two files are made (4.2 MB) the first time.
 //!
 //! Time comes from the USB serial port for now (a GPS later): the same `s` / `t` sync as the
 //! capture firmware (tools/q65time.ps1, tools/q65rx.ps1).
@@ -19,7 +24,7 @@
 //!   xCQ GB3MHZ JO02   add an expected message (up to 3); x alone clears them
 //!   g             go: decode every period (needs the clock synced); any line but s, t, i, d stops it
 //!   s / tU T / t  clock: read the timer, sync (UTC U us was timer T us), show the time
-//!   i             status: settings, clock, capture and memory figures
+//!   i             status: settings, clock, SD card, capture and memory figures
 //!   d             send the last capture: `DATA <bytes> <unix s>`, the bytes, `END`
 //!   l             level meter once a second (Enter stops it)
 //!   aN            ADC input N: 0 = GPIO26 (pin 31, the default), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34)
@@ -36,15 +41,23 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::fmt::Write as _;
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use embedded_alloc::LlffHeap as Heap;
+use embedded_hal_bus::spi::ExclusiveDevice;
+use embedded_sdmmc::sdcard::spi::AcquireOpts;
+use embedded_sdmmc::{Block, BlockDevice, BlockIdx, Mode as FileMode, RawFile, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager};
+use hal::fugit::RateExtU32;
+use hal::gpio::{bank0, FunctionSioOutput, FunctionSpi, Pin, PullDown, PullUp};
 use hal::pac::interrupt;
+use hal::Clock as _;
 use q65bench::clock::{hms, next_boundary, Clock as UtcClock};
 use q65bench::dsp::{to_s16, Decimator, Level, FS_IN, FS_OUT};
 use q65bench::{codeword, decode_rx, Platform, RxConfig};
+use q65bench::{SampleSource, SpectraStore};
 use rp235x_hal as hal;
 use usb_device::{class_prelude::*, prelude::*};
 use usbd_serial::SerialPort;
@@ -59,10 +72,8 @@ const XTAL_FREQ_HZ: u32 = 12_000_000;
 const HEAP_BYTES: usize = 220 * 1024;
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
+use embedded_alloc::LlffHeap as Heap;
 static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_BYTES] = [MaybeUninit::uninit(); HEAP_BYTES];
-
-/// The decoder's spill store (an SD file on the radio).
-static mut STORE: [f32; q65bench::STORE_F32] = [0.0; q65bench::STORE_F32];
 
 /// DMA ring of raw ADC samples: 8192 x u16 = 16 KiB (85 ms at 96 kHz), aligned for the DMA's
 /// address wrap.  It is the top 16 KiB of main RAM: build.rs starts the stack below it.
@@ -70,123 +81,35 @@ const RING_LEN: usize = 8192;
 const RING_BITS: u8 = 14; // log2(16 KiB)
 const RING: *mut u16 = 0x2007_C000 as *mut u16;
 
-/// One flash sector of 8 kHz s16 audio waiting to be programmed: SRAM8 (4 KiB at 0x2008_0000, just
-/// above the stack, used by nothing else).
-const SECTOR: usize = 4096;
-const STAGE: *mut u8 = 0x2008_0000 as *mut u8;
+/// Queue of 8 kHz audio (and the records that frame each capture) from the interrupt to the SD
+/// card: 160 KiB = 10 s.  The interrupt advances `Q_HEAD`, the main code `Q_TAIL` (both count bytes
+/// from start and wrap at usize).
+const Q_LEN: usize = 160 * 1024;
+static mut QUEUE: [u8; Q_LEN] = [0; Q_LEN];
+static Q_HEAD: AtomicUsize = AtomicUsize::new(0);
+static Q_TAIL: AtomicUsize = AtomicUsize::new(0);
+/// Queue records: capture start (magic, unix s, period, bytes that follow) and end (magic, stats).
+const REC_START: u32 = 0x5136_5354; // "Q6ST"
+const REC_END: u32 = 0x5136_454e; // "Q6EN"
+const START_LEN: usize = 20;
+const END_LEN: usize = 16;
 
-/// Flash area for the captures (offsets from the start of flash): 1 MiB .. 4 MiB.  The firmware
-/// must end below it (checked at start).
-const CAP_BASE: u32 = 0x0010_0000;
-const CAP_END: u32 = 0x0040_0000;
-const XIP_BASE: u32 = 0x1000_0000;
+/// `Q65AUDIO.PCM`: 4 slots of the longest capture (58 s), in 512-byte blocks.
+const N_SLOTS: u32 = 4;
+const SLOT_BYTES: u32 = (58 * FS_OUT * 2).div_ceil(512) * 512;
+const AUDIO_BYTES: u32 = N_SLOTS * SLOT_BYTES;
+/// `Q65SPEC.TMP`: the decoder's spill store (3 candidates need 344 KB).
+const SPEC_BYTES: u32 = 512 * 1024;
 
 /// ADC clock (48 MHz) / 500 = 96 kHz.
 const ADC_DIV_INT: u16 = 499;
 const DMA_CH: usize = 0;
 /// Signal-path interrupt interval.
 const TICK_US: u32 = 2000;
-/// A flash write longer than this may have let the DMA ring wrap (3/4 of its 85 ms).
-const RING_SAFE_US: u32 = 64_000;
 
 /// Delay through the decimating filters, in 96 kHz input samples: (29-1)/2 at 96 kHz plus
 /// (77-1)/2 at 24 kHz.
 const FILTER_DELAY_IN: u64 = 14 + 38 * 4;
-
-// ---------------------------------------------------------------------------------------------
-// flash programming from RAM
-
-/// Boot ROM flash functions, looked up before they are needed (the lookup code is in flash).
-#[derive(Clone, Copy)]
-struct FlashFns {
-    connect: unsafe extern "C" fn(),
-    exit_xip: unsafe extern "C" fn(),
-    erase: unsafe extern "C" fn(u32, usize, u32, u8),
-    program: unsafe extern "C" fn(u32, *const u8, usize),
-    flush: unsafe extern "C" fn(),
-}
-static mut FLASH_FNS: MaybeUninit<FlashFns> = MaybeUninit::uninit();
-
-/// Erase one 4 KiB sector at flash offset `offs` and program it from `data`, then restore the
-/// fast XIP read set up at boot.  Runs from RAM and touches no flash: nothing else may run meanwhile
-/// (it is called from the only interrupt; the main code just waits).
-#[inline(never)]
-#[link_section = ".data.ramfunc"]
-unsafe fn flash_sector_write(f: *const FlashFns, offs: u32, data: *const u8) {
-    const QMI: usize = 0x400d_0000;
-    let m0 = [(QMI + 0x0c) as *mut u32, (QMI + 0x10) as *mut u32, (QMI + 0x14) as *mut u32]; // TIMING, RFMT, RCMD
-    let (t, rf, rc) = (read_volatile(m0[0]), read_volatile(m0[1]), read_volatile(m0[2]));
-    let f = read_volatile(f);
-    (f.connect)();
-    (f.exit_xip)();
-    (f.erase)(offs, SECTOR, SECTOR as u32, 0x20);
-    (f.program)(offs, data, SECTOR);
-    (f.flush)();
-    write_volatile(m0[0], t);
-    write_volatile(m0[1], rf);
-    write_volatile(m0[2], rc);
-}
-
-// ---------------------------------------------------------------------------------------------
-// the capture state, owned by the timer interrupt (main touches it only with interrupts off)
-
-#[derive(Clone, Copy)]
-enum RecState {
-    Idle,
-    /// Writing starts once input sample `start_at` has passed through the filters.
-    Armed { start_at: u64, utc_s: i64, slot: u32 },
-    Rec { utc_s: i64, slot: u32, written: u32 },
-}
-
-/// A finished capture for the main loop.
-#[derive(Clone, Copy)]
-struct Done {
-    utc_s: i64,
-    slot: u32,
-    bytes: u32,
-    period: u32,
-    /// Flash writes in this capture that took longer than the ring can cover.
-    slow_writes: u32,
-    late: u32,
-    clipped: u32,
-}
-
-struct Rx {
-    rd: usize,
-    in_total: u64,
-    dec: Decimator,
-    clock: UtcClock,
-    /// 0 = not capturing.
-    period: u32,
-    state: RecState,
-    next_slot: u32,
-    /// The slot the main loop is reading (never written meanwhile).
-    busy_slot: Option<u32>,
-    done: Option<Done>,
-    /// Finished captures the main loop never took (it was still decoding).
-    missed: u32,
-    stage_len: usize,
-    // per capture
-    slow_writes: u32,
-    late: u32,
-    clipped: u32,
-    // since boot
-    flash_writes: u32,
-    flash_max_us: u32,
-    isr_max_us: u32,
-    isr_count: u32,
-    level: Option<Level>,
-}
-
-static mut RX: MaybeUninit<Rx> = MaybeUninit::uninit();
-
-fn slot_bytes(period: u32) -> u32 {
-    let b = (period - 2) * FS_OUT * 2;
-    b.div_ceil(SECTOR as u32) * SECTOR as u32
-}
-fn n_slots(period: u32) -> u32 {
-    (CAP_END - CAP_BASE) / slot_bytes(period)
-}
 
 fn timer_us() -> u64 {
     let t = unsafe { &*hal::pac::TIMER0::ptr() };
@@ -199,22 +122,91 @@ fn timer_us() -> u64 {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// the signal path, owned by the timer interrupt (main touches it only with interrupts off)
+
+#[derive(Clone, Copy)]
+enum RecState {
+    Idle,
+    /// Queueing starts once input sample `start_at` has passed through the filters.
+    Armed { start_at: u64, utc_s: i64 },
+    Rec { left: u32 },
+}
+
+struct Rx {
+    rd: usize,
+    in_total: u64,
+    dec: Decimator,
+    clock: UtcClock,
+    /// 0 = not capturing.
+    period: u32,
+    state: RecState,
+    /// Bytes of audio lost to a full queue and still to be queued as silence (keeps the length).
+    owed: u32,
+    /// The end record of the last capture, when the queue had no room for it yet.
+    end_pending: Option<[u32; 4]>,
+    // per capture
+    late: u32,
+    clipped: u32,
+    lost: u32,
+    // since boot
+    isr_max_us: u32,
+    isr_count: u32,
+    level: Option<Level>,
+}
+
+static mut RX: MaybeUninit<Rx> = MaybeUninit::uninit();
+
+fn q_free() -> usize {
+    Q_LEN - Q_HEAD.load(Ordering::Relaxed).wrapping_sub(Q_TAIL.load(Ordering::Acquire))
+}
+/// Queue `b` whole, or nothing.
+fn q_push(b: &[u8]) -> bool {
+    if q_free() < b.len() {
+        return false;
+    }
+    let q = addr_of_mut!(QUEUE) as *mut u8;
+    let h = Q_HEAD.load(Ordering::Relaxed);
+    for (i, &x) in b.iter().enumerate() {
+        unsafe { q.add(h.wrapping_add(i) % Q_LEN).write(x) };
+    }
+    Q_HEAD.store(h.wrapping_add(b.len()), Ordering::Release);
+    true
+}
+/// Bytes queued.
+fn q_len() -> usize {
+    Q_HEAD.load(Ordering::Acquire).wrapping_sub(Q_TAIL.load(Ordering::Relaxed))
+}
+/// Copy out the next `out.len()` queued bytes (they must be there) and drop them.
+fn q_pop(out: &mut [u8]) {
+    let q = addr_of!(QUEUE) as *const u8;
+    let t = Q_TAIL.load(Ordering::Relaxed);
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = unsafe { q.add(t.wrapping_add(i) % Q_LEN).read() };
+    }
+    Q_TAIL.store(t.wrapping_add(out.len()), Ordering::Release);
+}
+
 impl Rx {
-    /// Program the staged sector at `offs` (the rest of a last, partial sector is zeros).
-    fn write_stage(&mut self, offs: u32) {
-        let stage = STAGE;
-        for i in self.stage_len..SECTOR {
-            unsafe { stage.add(i).write(0) };
+    /// Queue silence owed for lost audio, then a pending end record.
+    fn settle(&mut self) {
+        const Z: [u8; 64] = [0; 64];
+        while self.owed > 0 {
+            let n = (self.owed as usize).min(Z.len());
+            if !q_push(&Z[..n]) {
+                return;
+            }
+            self.owed -= n as u32;
         }
-        let t0 = timer_us();
-        unsafe { flash_sector_write(addr_of!(FLASH_FNS) as *const FlashFns, offs, stage) };
-        let dt = (timer_us() - t0) as u32;
-        self.flash_writes += 1;
-        self.flash_max_us = self.flash_max_us.max(dt);
-        if dt > RING_SAFE_US {
-            self.slow_writes += 1;
+        if let Some(e) = self.end_pending {
+            let mut b = [0u8; END_LEN];
+            for (i, v) in e.iter().enumerate() {
+                b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            if q_push(&b) {
+                self.end_pending = None;
+            }
         }
-        self.stage_len = 0;
     }
 
     /// The timer interrupt's work: everything the DMA has written since the last call.
@@ -226,25 +218,16 @@ impl Rx {
         if lag > RING_LEN * 3 / 4 {
             self.late += 1;
         }
-        // arm for the next boundary at least 100 ms away
-        if self.period > 0 && matches!(self.state, RecState::Idle) {
+        self.settle();
+        // arm for the next boundary at least 100 ms away, once the last capture is fully queued
+        if self.period > 0 && matches!(self.state, RecState::Idle) && self.owed == 0 && self.end_pending.is_none() {
             if let Some(now_utc) = self.clock.utc_us(t_wr) {
                 let bnd = next_boundary(now_utc + 100_000, self.period);
                 let t_bnd = self.clock.timer_at(bnd).unwrap_or(t_wr);
                 let start_at = self.in_total + lag as u64 + t_bnd.saturating_sub(t_wr) * FS_IN as u64 / 1_000_000;
-                let n = n_slots(self.period);
-                let mut slot = self.next_slot % n;
-                for _ in 0..n {
-                    if Some(slot) != self.busy_slot && self.done.map(|d| d.slot) != Some(slot) {
-                        break;
-                    }
-                    slot = (slot + 1) % n;
-                }
-                self.next_slot = (slot + 1) % n;
-                self.state = RecState::Armed { start_at, utc_s: bnd / 1_000_000, slot };
+                self.state = RecState::Armed { start_at, utc_s: bnd / 1_000_000 };
             }
         }
-        let stage = STAGE;
         while self.rd != wr {
             let raw = unsafe { read_volatile(RING.add(self.rd)) } & 0x0fff;
             self.rd = (self.rd + 1) & (RING_LEN - 1);
@@ -259,45 +242,36 @@ impl Rx {
             if let Some(lv) = &mut self.level {
                 lv.out(y);
             }
-            match self.state {
-                RecState::Armed { start_at, utc_s, slot } if self.in_total >= start_at + FILTER_DELAY_IN => {
-                    self.state = RecState::Rec { utc_s, slot, written: 0 };
-                    self.stage_len = 0;
-                    self.slow_writes = 0;
+            if let RecState::Armed { start_at, utc_s } = self.state {
+                if self.in_total >= start_at + FILTER_DELAY_IN {
+                    let total = (self.period - 2) * FS_OUT * 2;
+                    let mut h = [0u8; START_LEN];
+                    h[0..4].copy_from_slice(&REC_START.to_le_bytes());
+                    h[4..12].copy_from_slice(&utc_s.to_le_bytes());
+                    h[12..16].copy_from_slice(&self.period.to_le_bytes());
+                    h[16..20].copy_from_slice(&total.to_le_bytes());
+                    // no room even for the start record: skip this period
+                    self.state = if q_push(&h) { RecState::Rec { left: total } } else { RecState::Idle };
                     self.late = 0;
                     self.clipped = 0;
+                    self.lost = 0;
                 }
-                _ => {}
             }
-            if let RecState::Rec { utc_s, slot, written } = self.state {
-                let b = to_s16(y).to_le_bytes();
-                unsafe {
-                    stage.add(self.stage_len).write(b[0]);
-                    stage.add(self.stage_len + 1).write(b[1]);
+            if let RecState::Rec { left } = self.state {
+                if self.owed > 0 {
+                    self.settle();
                 }
-                self.stage_len += 2;
-                let total = (self.period - 2) * FS_OUT * 2;
-                let written = written + 2;
-                let base = CAP_BASE + slot * slot_bytes(self.period);
-                if self.stage_len == SECTOR || written == total {
-                    self.write_stage(base + (written - 1) / SECTOR as u32 * SECTOR as u32);
+                if self.owed > 0 || !q_push(&to_s16(y).to_le_bytes()) {
+                    self.owed += 2;
+                    self.lost += 2;
                 }
-                if written == total {
-                    if self.done.is_some() {
-                        self.missed += 1;
-                    }
-                    self.done = Some(Done {
-                        utc_s,
-                        slot,
-                        bytes: total,
-                        period: self.period,
-                        slow_writes: self.slow_writes,
-                        late: self.late,
-                        clipped: self.clipped,
-                    });
+                let left = left - 2;
+                if left == 0 {
+                    self.end_pending = Some([REC_END, self.late, self.clipped, self.lost]);
+                    self.settle();
                     self.state = RecState::Idle;
                 } else {
-                    self.state = RecState::Rec { utc_s, slot, written };
+                    self.state = RecState::Rec { left };
                 }
             }
         }
@@ -305,7 +279,7 @@ impl Rx {
     }
 }
 
-/// Run `f` on the capture state with the timer interrupt held off.
+/// Run `f` on the signal-path state with the timer interrupt held off.
 fn with_rx<R>(f: impl FnOnce(&mut Rx) -> R) -> R {
     cortex_m::interrupt::free(|_| f(unsafe { (*addr_of_mut!(RX)).assume_init_mut() }))
 }
@@ -317,6 +291,537 @@ fn TIMER0_IRQ_0() {
     let next = t.timerawl().read().bits().wrapping_add(TICK_US);
     t.alarm0().write(|w| unsafe { w.bits(next) });
     unsafe { (*addr_of_mut!(RX)).assume_init_mut() }.service();
+}
+
+// ---------------------------------------------------------------------------------------------
+// the SD card (main code only)
+
+type SdSck = Pin<bank0::Gpio10, FunctionSpi, PullDown>;
+type SdMosi = Pin<bank0::Gpio11, FunctionSpi, PullDown>;
+type SdMiso = Pin<bank0::Gpio12, FunctionSpi, PullUp>;
+type SdCs = Pin<bank0::Gpio22, FunctionSioOutput, PullDown>;
+type SdBus = hal::spi::Spi<hal::spi::Enabled, hal::pac::SPI1, (SdMosi, SdMiso, SdSck), 8>;
+type Delay = hal::Timer<hal::timer::CopyableTimer0>;
+type SdDev = ExclusiveDevice<SdBus, SdCs, Delay>;
+type Card = SdCard<SdDev, Delay>;
+type Vm = VolumeManager<Disk, FixedTime>;
+
+/// The card as the FAT code sees it.  A card formatted without a partition table (a FAT boot
+/// sector in block 0, as Windows formats small cards) is shown with a one-entry partition table
+/// in front of it: block 0 is made up, block n is the card's block n - 1.
+struct Disk {
+    card: Card,
+    /// Partition type of the made-up table (0 = the card has a real one).
+    floppy_type: u8,
+    card_blocks: u32,
+    /// First block of the last read (to map where a file lies).
+    last_read: Cell<u32>,
+}
+impl Disk {
+    fn mbr(&self) -> Block {
+        let mut b = Block::new();
+        let e = &mut b.contents[446..462];
+        e[0] = 0x00; // not bootable
+        e[4] = self.floppy_type;
+        e[8..12].copy_from_slice(&1u32.to_le_bytes()); // starts at block 1
+        e[12..16].copy_from_slice(&self.card_blocks.to_le_bytes());
+        b.contents[510] = 0x55;
+        b.contents[511] = 0xAA;
+        b
+    }
+}
+impl BlockDevice for Disk {
+    type Error = embedded_sdmmc::SdCardError;
+    fn read(&self, blocks: &mut [Block], start: BlockIdx) -> Result<(), Self::Error> {
+        self.last_read.set(start.0);
+        if self.floppy_type == 0 {
+            return self.card.read(blocks, start);
+        }
+        let (blocks, first) = if start.0 == 0 && !blocks.is_empty() {
+            blocks[0] = self.mbr();
+            (&mut blocks[1..], 1)
+        } else {
+            (blocks, start.0)
+        };
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        self.card.read(blocks, BlockIdx(first - 1))
+    }
+    fn write(&self, blocks: &[Block], start: BlockIdx) -> Result<(), Self::Error> {
+        if self.floppy_type == 0 {
+            return self.card.write(blocks, start);
+        }
+        // writes to the made-up table go nowhere
+        let (blocks, first) = if start.0 == 0 && !blocks.is_empty() { (&blocks[1..], 1) } else { (blocks, start.0) };
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        self.card.write(blocks, BlockIdx(first - 1))
+    }
+    fn num_blocks(&self) -> Result<embedded_sdmmc::BlockCount, Self::Error> {
+        let n = self.card.num_blocks()?;
+        Ok(embedded_sdmmc::BlockCount(n.0 + (self.floppy_type != 0) as u32))
+    }
+}
+
+/// File times: no calendar yet.
+struct FixedTime;
+impl TimeSource for FixedTime {
+    fn get_timestamp(&self) -> Timestamp {
+        Timestamp { year_since_1970: 56, zero_indexed_month: 0, zero_indexed_day: 0, hours: 0, minutes: 0, seconds: 0 }
+    }
+}
+
+struct Sd {
+    vm: Vm,
+    audio: RawFile,
+    spec: RawFile,
+    card_mb: u32,
+    /// Where the two files lie on the card: (file block, card block, blocks) runs, so the decoder
+    /// reads the audio and reads and writes its spill rows with multi-block transfers instead of
+    /// block by block through the FAT code (the FAT code still writes the audio).
+    audio_runs: Vec<(u32, u32, u32)>,
+    spec_runs: Vec<(u32, u32, u32)>,
+    /// For the status line.
+    pieces: String,
+}
+
+type SdErr = embedded_sdmmc::SdCardError;
+
+/// Read (`write` false) or write blocks `fb ..` of a mapped file straight from / to the card.
+fn file_blocks(vm: &Vm, runs: &[(u32, u32, u32)], fb: u32, rd: Option<&mut [Block]>, wr: Option<&[Block]>) -> Result<(), SdErr> {
+    let len = rd.as_ref().map_or(0, |b| b.len()).max(wr.map_or(0, |b| b.len())) as u32;
+    let (mut rd, wr) = (rd, wr);
+    let mut i = 0u32;
+    while i < len {
+        let f = fb + i;
+        let Some(&(rf, rdb, rn)) = runs.iter().find(|r| f >= r.0 && f < r.0 + r.2) else {
+            return Err(SdErr::BadState);
+        };
+        let k = (rf + rn - f).min(len - i);
+        let at = BlockIdx(rdb + (f - rf));
+        let (a, z) = (i as usize, (i + k) as usize);
+        match (&mut rd, wr) {
+            (Some(b), _) => vm.device(|d| d.read(&mut b[a..z], at))?,
+            (None, Some(b)) => vm.device(|d| d.write(&b[a..z], at))?,
+            _ => {}
+        }
+        i += k;
+    }
+    Ok(())
+}
+
+impl Sd {
+    fn audio_read(&self, fb: u32, blocks: &mut [Block]) -> Result<(), SdErr> {
+        file_blocks(&self.vm, &self.audio_runs, fb, Some(blocks), None)
+    }
+    fn spec_read(&self, fb: u32, blocks: &mut [Block]) -> Result<(), SdErr> {
+        file_blocks(&self.vm, &self.spec_runs, fb, Some(blocks), None)
+    }
+    fn spec_write(&self, fb: u32, blocks: &[Block]) -> Result<(), SdErr> {
+        file_blocks(&self.vm, &self.spec_runs, fb, None, Some(blocks))
+    }
+}
+
+/// Where `file` (`bytes` long) lies on the card: read one byte of each of its blocks through the
+/// FAT code and note which card block came in.
+fn map_file(b: &mut Board, vm: &Vm, file: RawFile, bytes: u32) -> Result<Vec<(u32, u32, u32)>, String> {
+    let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+    let mut one = [0u8; 1];
+    for fb in 0..bytes / 512 {
+        vm.file_seek_from_start(file, fb * 512)
+            .and_then(|_| vm.read(file, &mut one))
+            .map_err(|e| format!("mapping: {:?}", e))?;
+        let db = vm.device(|d| d.last_read.get());
+        match runs.last_mut() {
+            Some((f, d, n)) if *f + *n == fb && *d + *n == db => *n += 1,
+            _ => runs.push((fb, db, 1)),
+        }
+        if fb % 256 == 0 {
+            b.poll();
+        }
+    }
+    Ok(runs)
+}
+
+/// What the main code knows about the queue's captures and the card.
+#[derive(Clone, Copy)]
+struct Done {
+    utc_s: i64,
+    slot: u32,
+    bytes: u32,
+    period: u32,
+    late: u32,
+    clipped: u32,
+    lost: u32,
+}
+
+enum WState {
+    Header,
+    Data { utc_s: i64, period: u32, total: u32, done: u32, slot: u32 },
+    Trailer { utc_s: i64, period: u32, total: u32, slot: u32 },
+}
+
+struct Writer {
+    st: WState,
+    /// A finished capture waiting to be decoded.
+    pending: Option<Done>,
+    /// The slot being decoded or sent (never written meanwhile).
+    busy: Option<u32>,
+    next_slot: u32,
+    missed: u32,
+    sd_errors: u32,
+    last_error: Option<String>,
+    q_peak: usize,
+    write_max_us: u32,
+}
+
+static mut SD: Option<Sd> = None;
+static mut WR: Writer = Writer {
+    st: WState::Header,
+    pending: None,
+    busy: None,
+    next_slot: 0,
+    missed: 0,
+    sd_errors: 0,
+    last_error: None,
+    q_peak: 0,
+    write_max_us: 0,
+};
+
+/// The card, once it is set up (main code only).
+fn sd() -> Option<&'static Sd> {
+    unsafe { (*addr_of!(SD)).as_ref() }
+}
+fn wr() -> &'static mut Writer {
+    unsafe { &mut *addr_of_mut!(WR) }
+}
+
+fn sd_error<E: core::fmt::Debug>(what: &str, e: E) {
+    let w = wr();
+    w.sd_errors += 1;
+    w.last_error = Some(format!("{}: {:?}", what, e));
+}
+
+/// Move what the interrupt has queued to the card: called from the main loop and from the decoder's
+/// callbacks.  Writes whole 512-byte blocks of a slot (the last one of a capture may be short).
+fn pump() {
+    let Some(sd) = sd() else {
+        // no card: drop the audio so the interrupt never stalls
+        let n = q_len();
+        Q_TAIL.store(Q_TAIL.load(Ordering::Relaxed).wrapping_add(n), Ordering::Release);
+        return;
+    };
+    let w = wr();
+    w.q_peak = w.q_peak.max(q_len());
+    loop {
+        let avail = q_len();
+        match w.st {
+            WState::Header => {
+                if avail < START_LEN {
+                    return;
+                }
+                let mut h = [0u8; START_LEN];
+                q_pop(&mut h);
+                let magic = u32::from_le_bytes(h[0..4].try_into().unwrap());
+                if magic != REC_START {
+                    // lost framing (should not happen): drop the queue
+                    let n = q_len();
+                    Q_TAIL.store(Q_TAIL.load(Ordering::Relaxed).wrapping_add(n), Ordering::Release);
+                    sd_error("queue", magic);
+                    return;
+                }
+                let utc_s = i64::from_le_bytes(h[4..12].try_into().unwrap());
+                let period = u32::from_le_bytes(h[12..16].try_into().unwrap());
+                let total = u32::from_le_bytes(h[16..20].try_into().unwrap());
+                let mut slot = w.next_slot % N_SLOTS;
+                for _ in 0..N_SLOTS {
+                    if Some(slot) != w.busy && w.pending.map(|d| d.slot) != Some(slot) {
+                        break;
+                    }
+                    slot = (slot + 1) % N_SLOTS;
+                }
+                w.next_slot = (slot + 1) % N_SLOTS;
+                w.st = WState::Data { utc_s, period, total, done: 0, slot };
+            }
+            WState::Data { utc_s, period, total, done, slot } => {
+                if done == total {
+                    w.st = WState::Trailer { utc_s, period, total, slot };
+                    continue;
+                }
+                let n = ((total - done) as usize).min(512 - done as usize % 512);
+                if avail < n {
+                    return;
+                }
+                let mut blk = [0u8; 512];
+                q_pop(&mut blk[..n]);
+                let t0 = timer_us();
+                let r = sd
+                    .vm
+                    .file_seek_from_start(sd.audio, slot * SLOT_BYTES + done)
+                    .and_then(|_| sd.vm.write(sd.audio, &blk[..n]));
+                if let Err(e) = r {
+                    sd_error("audio write", e);
+                }
+                w.write_max_us = w.write_max_us.max((timer_us() - t0) as u32);
+                w.st = WState::Data { utc_s, period, total, done: done + n as u32, slot };
+            }
+            WState::Trailer { utc_s, period, total, slot } => {
+                if avail < END_LEN {
+                    return;
+                }
+                let mut e = [0u8; END_LEN];
+                q_pop(&mut e);
+                let v = |i: usize| u32::from_le_bytes(e[i * 4..i * 4 + 4].try_into().unwrap());
+                if w.pending.is_some() {
+                    w.missed += 1;
+                }
+                w.pending = Some(Done { utc_s, slot, bytes: total, period, late: v(1), clipped: v(2), lost: v(3) });
+                w.st = WState::Header;
+            }
+        }
+    }
+}
+
+/// A capture in `Q65AUDIO.PCM`, read by the decoder: s16 -> f32 / 32768, as the radio app.  Reads
+/// go straight to the card, 16 KiB at a time, through a cache.
+const PCM_CACHE: usize = 32;
+struct PcmCache {
+    first: u32,
+    n: u32,
+    blocks: [Block; PCM_CACHE],
+}
+struct SdPcm {
+    off: u32,
+    samples: usize,
+    cache: core::cell::RefCell<PcmCache>,
+}
+impl SdPcm {
+    fn new(off: u32, samples: usize) -> Self {
+        Self { off, samples, cache: core::cell::RefCell::new(PcmCache { first: 0, n: 0, blocks: core::array::from_fn(|_| Block::new()) }) }
+    }
+}
+impl SampleSource for SdPcm {
+    fn len(&self) -> usize {
+        self.samples
+    }
+    fn read_block(&self, start: usize, out: &mut [f32]) -> usize {
+        pump();
+        let n = if start >= self.samples { 0 } else { out.len().min(self.samples - start) };
+        out[n..].iter_mut().for_each(|v| *v = 0.0);
+        let Some(sd) = sd() else {
+            out[..n].iter_mut().for_each(|v| *v = 0.0);
+            return n;
+        };
+        let end_block = (self.off + 2 * self.samples as u32).div_ceil(512);
+        let mut c = self.cache.borrow_mut();
+        for (i, o) in out[..n].iter_mut().enumerate() {
+            let p = self.off + 2 * (start + i) as u32;
+            let fb = p / 512;
+            if fb < c.first || fb >= c.first + c.n {
+                let k = (end_block - fb).min(PCM_CACHE as u32);
+                if let Err(e) = sd.audio_read(fb, &mut c.blocks[..k as usize]) {
+                    sd_error("audio read", e);
+                }
+                c.first = fb;
+                c.n = k;
+            }
+            let blk = &c.blocks[(fb - c.first) as usize].contents;
+            let j = (p % 512) as usize;
+            *o = i16::from_le_bytes([blk[j], blk[j + 1]]) as f32 * (1.0 / 32768.0);
+        }
+        n
+    }
+}
+
+/// Largest spill row moved in one transfer (the decoder's rows are 7 KiB).
+const ROW_MAX: usize = 8192;
+
+/// The decoder's spill store in `Q65SPEC.TMP` (an SD file on the radio too).
+struct SdStore {
+    ncols: usize,
+    nrows: usize,
+    dropped: Cell<usize>,
+}
+fn as_bytes(v: &[f32]) -> &[u8] {
+    unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+fn as_bytes_mut(v: &mut [f32]) -> &mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4) }
+}
+impl SpectraStore for SdStore {
+    fn begin(&mut self, ncols: usize) {
+        self.ncols = ncols;
+        self.nrows = 0;
+    }
+    fn append_row(&mut self, row: &[f32]) {
+        pump();
+        let rb = self.ncols * 4;
+        let Some(sd) = sd() else { return };
+        if (self.nrows + 1) * rb > SPEC_BYTES as usize {
+            self.dropped.set(self.dropped.get() + 1);
+        } else if rb % 512 == 0 && rb <= ROW_MAX {
+            // whole blocks: one multi-block write
+            let mut blks: [Block; ROW_MAX / 512] = core::array::from_fn(|_| Block::new());
+            let nb = rb / 512;
+            let bytes = as_bytes(&row[..self.ncols]);
+            for (i, bl) in blks[..nb].iter_mut().enumerate() {
+                bl.contents.copy_from_slice(&bytes[i * 512..(i + 1) * 512]);
+            }
+            if let Err(e) = sd.spec_write((self.nrows * nb) as u32, &blks[..nb]) {
+                sd_error("spill write", e);
+            }
+        } else if let Err(e) = sd
+            .vm
+            .file_seek_from_start(sd.spec, (self.nrows * rb) as u32)
+            .and_then(|_| sd.vm.write(sd.spec, as_bytes(&row[..self.ncols])))
+        {
+            sd_error("spill write", e);
+        }
+        self.nrows += 1;
+    }
+    fn read_row(&self, idx: usize, out: &mut [f32]) {
+        pump();
+        let rb = self.ncols * 4;
+        let Some(sd) = sd() else { return };
+        if (idx + 1) * rb > SPEC_BYTES as usize {
+            out.iter_mut().for_each(|v| *v = 0.0);
+            return;
+        }
+        if rb % 512 == 0 && rb <= ROW_MAX {
+            let mut blks: [Block; ROW_MAX / 512] = core::array::from_fn(|_| Block::new());
+            let nb = rb / 512;
+            if let Err(e) = sd.spec_read((idx * nb) as u32, &mut blks[..nb]) {
+                sd_error("spill read", e);
+            }
+            let bytes = as_bytes_mut(&mut out[..self.ncols]);
+            for (i, bl) in blks[..nb].iter().enumerate() {
+                bytes[i * 512..(i + 1) * 512].copy_from_slice(&bl.contents);
+            }
+            return;
+        }
+        if let Err(e) = sd
+            .vm
+            .file_seek_from_start(sd.spec, (idx * rb) as u32)
+            .and_then(|_| sd.vm.read(sd.spec, as_bytes_mut(&mut out[..self.ncols])).map(|_| ()))
+        {
+            sd_error("spill read", e);
+        }
+    }
+    fn nrows(&self) -> usize {
+        self.nrows
+    }
+    fn ncols(&self) -> usize {
+        self.ncols
+    }
+}
+
+/// Make `file` at least `bytes` long (zeros), polling USB.
+fn extend_file(b: &mut Board, vm: &Vm, file: RawFile, bytes: u32, name: &str) -> Result<(), String> {
+    let len = vm.file_length(file).map_err(|e| format!("{:?}", e))?;
+    if len >= bytes {
+        return Ok(());
+    }
+    b.print(&format!("-- making {} ({} KB) on the SD card ...", name, bytes / 1024));
+    vm.file_seek_from_end(file, 0).map_err(|e| format!("{:?}", e))?;
+    let z = [0u8; 512];
+    let mut at = len;
+    let t0 = timer_us();
+    while at < bytes {
+        let n = (bytes - at).min(512 - at % 512);
+        vm.write(file, &z[..n as usize]).map_err(|e| format!("{:?}", e))?;
+        at += n;
+        b.poll();
+        pump();
+    }
+    vm.flush_file(file).map_err(|e| format!("{:?}", e))?;
+    b.print(&format!("   done in {:.1} s", (timer_us() - t0) as f32 / 1e6));
+    Ok(())
+}
+
+/// Start the card and open (making them the first time) the two files.
+fn sd_start(b: &mut Board, card: Card, peri_hz: u32) -> Result<(), String> {
+    let bytes = card.num_bytes().map_err(|e| format!("card: {:?}", e))?;
+    // block 0 at 400 kHz, then the fastest speed that reads it the same
+    let mut slow = [Block::new()];
+    card.read(&mut slow, BlockIdx(0)).map_err(|e| format!("block 0: {:?}", e))?;
+    let c = &slow[0].contents;
+    let mut s = String::from("   block 0: partition 1");
+    for x in &c[446..462] {
+        let _ = write!(s, " {:02x}", x);
+    }
+    let _ = write!(s, "; signature {:02x} {:02x}; starts {:02x} {:02x} {:02x}", c[510], c[511], c[0], c[1], c[2]);
+    b.print(&s);
+    let mut speed = 0;
+    for mhz in [25u32, 18, 12, 8, 4, 1] {
+        card.spi(|d| d.bus_mut().set_baudrate(peri_hz.Hz(), mhz.MHz()));
+        let mut fast = [Block::new()];
+        let ok = (0..4).all(|_| card.read(&mut fast, BlockIdx(0)).is_ok() && fast[0].contents == slow[0].contents);
+        if ok {
+            speed = mhz;
+            break;
+        }
+        b.print(&format!("   block 0 reads differently at {} MHz", mhz));
+    }
+    if speed == 0 {
+        return Err(String::from("block 0 reads differently at every speed above 400 kHz"));
+    }
+    // a FAT boot sector in block 0 (jump, 512-byte sectors) where a partition table would be
+    let floppy = (c[0] == 0xEB || c[0] == 0xE9) && c[11] == 0x00 && c[12] == 0x02 && (c[446] & 0x7F) != 0;
+    let floppy_type = if !floppy {
+        0
+    } else if &c[82..87] == b"FAT32" {
+        0x0C
+    } else {
+        0x06
+    };
+    b.print(&format!(
+        "   SPI clock {} MHz; {}",
+        speed,
+        match floppy_type {
+            0 => "partition table",
+            0x0C => "no partition table, FAT32 from block 0",
+            _ => "no partition table, FAT12/16 from block 0",
+        }
+    ));
+    let card_blocks = (bytes / 512) as u32;
+    let vm: Vm = VolumeManager::new(Disk { card, floppy_type, card_blocks, last_read: Cell::new(0) }, FixedTime);
+    let vol = vm.open_raw_volume(VolumeIdx(0)).map_err(|e| format!("volume: {:?}", e))?;
+    let root = vm.open_root_dir(vol).map_err(|e| format!("root: {:?}", e))?;
+    let audio = vm
+        .open_file_in_dir(root, "Q65AUDIO.PCM", FileMode::ReadWriteCreateOrAppend)
+        .map_err(|e| format!("Q65AUDIO.PCM: {:?}", e))?;
+    let spec = vm
+        .open_file_in_dir(root, "Q65SPEC.TMP", FileMode::ReadWriteCreateOrAppend)
+        .map_err(|e| format!("Q65SPEC.TMP: {:?}", e))?;
+    extend_file(b, &vm, audio, AUDIO_BYTES, "Q65AUDIO.PCM")?;
+    extend_file(b, &vm, spec, SPEC_BYTES, "Q65SPEC.TMP")?;
+    // the link at 25 MHz: write a pattern to the spill file and read it back
+    let mut pat = [0u8; 2048];
+    let seed = timer_us() as u32;
+    for (i, v) in pat.iter_mut().enumerate() {
+        *v = (seed.wrapping_mul(2_654_435_761).wrapping_add(i as u32 * 40_503) >> 13) as u8;
+    }
+    let mut back = [0u8; 2048];
+    vm.file_seek_from_start(spec, 0)
+        .and_then(|_| vm.write(spec, &pat))
+        .and_then(|_| vm.file_seek_from_start(spec, 0))
+        .and_then(|_| vm.read(spec, &mut back))
+        .map_err(|e| format!("check: {:?}", e))?;
+    // (the one-block cache moved on to blocks 0, 1, 2 before block 3 came back: all four were read)
+    if pat != back {
+        let bad = pat.iter().zip(back.iter()).filter(|(a, b)| a != b).count();
+        return Err(format!("read-back check failed ({} of 2048 bytes differ)", bad));
+    }
+    let t0 = timer_us();
+    let audio_runs = map_file(b, &vm, audio, AUDIO_BYTES)?;
+    let spec_runs = map_file(b, &vm, spec, SPEC_BYTES)?;
+    let pieces = format!("files in {} + {} pieces on the card", audio_runs.len(), spec_runs.len());
+    b.print(&format!("   {} (mapped in {:.1} s)", pieces, (timer_us() - t0) as f32 / 1e6));
+    let card_mb = (bytes / 1_000_000) as u32;
+    unsafe { *addr_of_mut!(SD) = Some(Sd { vm, audio, spec, card_mb, audio_runs, spec_runs, pieces }) };
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -367,6 +872,7 @@ impl Platform for Board {
     }
     fn idle(&mut self) {
         self.poll();
+        pump();
     }
 }
 
@@ -443,7 +949,6 @@ const PAINT: u32 = 0x5A5A_A5A5;
 extern "C" {
     static mut __sheap: u32;
     static _stack_start: u32;
-    static __flash_binary_end: u32;
 }
 /// Fill the free stack with the pattern, and set the stack limit (MSPLIM) to its bottom so an
 /// overflow faults (and is reported) instead of overwriting the decoder's memory.
@@ -485,7 +990,7 @@ impl Settings {
     }
 }
 
-fn menu(b: &mut Board, st: &Settings, ch: u8) {
+fn menu(b: &mut Board, st: &Settings, ch: u8, sd_msg: &str) {
     b.print("");
     b.print(&format!(
         "Q65 receiver: Q65-{}  {:.0}-{:.0} Hz  ADC{} ({})  expect: {}",
@@ -496,6 +1001,7 @@ fn menu(b: &mut Board, st: &Settings, ch: u8) {
         PIN_NAME[ch as usize],
         if st.expect.is_empty() { String::from("-") } else { st.expect.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(" / ") }
     ));
+    b.print(&format!("  SD card: {}", sd_msg));
     b.print("  m30B  mode (period 15/30/60, submode A-E)     f600 1800  search range, Hz");
     b.print("  xCQ GB3MHZ JO02  add an expected message (x alone clears)");
     b.print("  g     go: decode every period (the clock must be synced); any line but s/t/i/d stops");
@@ -506,9 +1012,8 @@ fn menu(b: &mut Board, st: &Settings, ch: u8) {
     }
 }
 
-fn status(b: &mut Board, st: &Settings, running: bool) {
-    let (clock, fw, fmax, isr, missed, n) =
-        with_rx(|r| (r.clock, r.flash_writes, r.flash_max_us, r.isr_max_us, r.missed, n_slots(st.period)));
+fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
+    let (clock, isr, cnt) = with_rx(|r| (r.clock, r.isr_max_us, r.isr_count));
     let now = timer_us();
     let mut s = format!("-- Q65-{} {}; ", st.mode(), if running { "running" } else { "stopped" });
     match clock.utc_us(now) {
@@ -519,38 +1024,22 @@ fn status(b: &mut Board, st: &Settings, running: bool) {
         None => s.push_str("clock not synced"),
     }
     b.print(&s);
+    let w = wr();
     b.print(&format!(
-        "   flash: {} slots of {} KiB; {} sector writes, longest {:.1} ms; signal interrupt longest {:.1} ms; missed decodes {}",
-        n,
-        slot_bytes(st.period) / 1024,
-        fw,
-        fmax as f32 / 1000.0,
-        isr as f32 / 1000.0,
-        missed
+        "   SD card: {}; longest block write {:.1} ms; errors {}{}",
+        sd_msg,
+        w.write_max_us as f32 / 1000.0,
+        w.sd_errors,
+        w.last_error.as_ref().map_or(String::new(), |e| format!(" (last: {})", e))
     ));
-    {
-        let t = unsafe { &*hal::pac::TIMER0::ptr() };
-        let (cnt, rd, tot) = with_rx(|r| (r.isr_count, r.rd, r.in_total));
-        let irq_on = cortex_m::register::primask::read().is_active();
-        let iser0 = unsafe { read_volatile(0xE000_E100 as *const u32) };
-        let dma = unsafe { &*hal::pac::DMA::ptr() };
-        b.print(&format!(
-            "   diag: irq {} (iser0 0x{:x}) inte {} intr {} armed {} alarm0 {} now {}; isr {}; dma wr {} rd {} in {} ctrl 0x{:08x} adc cs 0x{:08x}",
-            if irq_on { "on" } else { "MASKED" },
-            iser0,
-            t.inte().read().bits(),
-            t.intr().read().bits(),
-            t.armed().read().bits(),
-            t.alarm0().read().bits(),
-            t.timerawl().read().bits(),
-            cnt,
-            dma_pos(),
-            rd,
-            tot,
-            dma.ch(DMA_CH).ch_ctrl_trig().read().bits(),
-            unsafe { &*hal::pac::ADC::ptr() }.cs().read().bits()
-        ));
-    }
+    b.print(&format!(
+        "   audio queue: peak {} of {} KiB; signal interrupt longest {:.1} ms ({} runs); missed decodes {}",
+        w.q_peak / 1024,
+        Q_LEN / 1024,
+        isr as f32 / 1000.0,
+        cnt,
+        w.missed
+    ));
     let (used, avail) = stack_use();
     b.print(&format!(
         "   memory: heap {} of {} KiB used now; stack peak {} of {} B",
@@ -559,6 +1048,42 @@ fn status(b: &mut Board, st: &Settings, running: bool) {
         used,
         avail
     ));
+}
+
+/// The line for one decoded period.
+fn print_rx(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::RxResult, dropped: usize) {
+    let mut s = String::from("RX ");
+    let _ = hms(d.utc_s * 1_000_000, &mut s);
+    s.truncate(s.len() - 4); // no milliseconds
+    let _ = write!(s, " Q65-{}{}  ", d.period, (b'A' + st.submode) as char);
+    // DT as WSJT-X and the radio app show it: from the TX start, 0.5 s into a 15 / 30 s period and
+    // 1 s into a 60 s one (the decoder's dt_s is from the period start)
+    let tx0 = if d.period == 60 { 1.0 } else { 0.5 };
+    match &r.decoded {
+        Some(x) => {
+            let _ = write!(
+                s,
+                "{}  {:.0} Hz  dt {:.2} s  snr {:.1} dB{}",
+                x.text,
+                x.freq_hz,
+                x.dt_s - tx0,
+                x.snr_db,
+                if r.template { "  (T)" } else { "" }
+            );
+        }
+        None => s.push_str("no decode"),
+    }
+    let _ = write!(s, "  [{:.1} s]", r.ms as f32 / 1000.0);
+    if d.lost > 0 || d.late > 0 {
+        let _ = write!(s, "  AUDIO GAPS: lost {} ms, late {}", d.lost / 16, d.late);
+    }
+    if d.clipped > 0 {
+        let _ = write!(s, "  clipped {}", d.clipped);
+    }
+    if dropped > 0 {
+        let _ = write!(s, "  spill file too small ({} rows)", dropped);
+    }
+    b.print(&s);
 }
 
 #[hal::entry]
@@ -578,7 +1103,7 @@ fn main() -> ! {
         &mut watchdog,
     )
     .unwrap();
-    let _timer = hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks);
+    let timer = hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks);
 
     let sio = hal::Sio::new(pac.SIO);
     let pins = hal::gpio::Pins::new(pac.IO_BANK0, pac.PADS_BANK0, sio.gpio_bank0, &mut pac.RESETS);
@@ -594,6 +1119,29 @@ fn main() -> ! {
     let _adc_pin2 = hal::adc::AdcPin::new(pins.gpio28.into_floating_input()).unwrap();
     pac.RESETS.reset().modify(|_, w| w.dma().clear_bit());
     while pac.RESETS.reset_done().read().dma().bit_is_clear() {}
+
+    // SD card on SPI1, 400 kHz until the card is up
+    let sck: SdSck = pins.gpio10.into_function();
+    let mosi: SdMosi = pins.gpio11.into_function();
+    let miso: SdMiso = pins.gpio12.into_pull_up_input().into_function();
+    let cs: SdCs = pins.gpio22.into_push_pull_output_in_state(hal::gpio::PinState::High);
+    let peri_hz = clocks.peripheral_clock.freq().to_Hz();
+    let spi: SdBus = hal::spi::Spi::new(pac.SPI1, (mosi, miso, sck)).init(
+        &mut pac.RESETS,
+        clocks.peripheral_clock.freq(),
+        400.kHz(),
+        embedded_hal::spi::MODE_0,
+    );
+    // the card wants at least 74 clocks with CS high before its first command
+    let mut spi = spi;
+    {
+        use embedded_hal::spi::SpiBus;
+        let _ = spi.write(&[0xFF; 10]);
+        let _ = spi.flush();
+    }
+    let sd_dev: SdDev = ExclusiveDevice::new(spi, cs, timer).unwrap();
+    // CRC off (the SPI-mode default): the test card rejects CMD59; sd_start checks a block instead
+    let mut card = Some(SdCard::new_with_options(sd_dev, timer, AcquireOpts { use_crc: false, acquire_retries: 50 }));
 
     let bus: &'static UsbBusAllocator<Bus> = cortex_m::singleton!(: UsbBusAllocator<Bus> =
         UsbBusAllocator::new(hal::usb::UsbBus::new(
@@ -617,20 +1165,6 @@ fn main() -> ! {
         .build();
     let mut b = Board { usb, serial };
 
-    // the boot ROM's flash functions, for the interrupt's flash writes
-    unsafe {
-        use hal::rom_data as r;
-        (*addr_of_mut!(FLASH_FNS)).write(FlashFns {
-            connect: r::connect_internal_flash::ptr(),
-            exit_xip: r::flash_exit_xip::ptr(),
-            erase: r::flash_range_erase::ptr(),
-            program: r::flash_range_program::ptr(),
-            flush: r::flash_flush_cache::ptr(),
-        });
-    }
-    let fw_end = addr_of!(__flash_binary_end) as u32;
-    let fw_fits = fw_end <= XIP_BASE + CAP_BASE;
-
     start_adc_dma();
     unsafe {
         (*addr_of_mut!(RX)).write(Rx {
@@ -640,16 +1174,11 @@ fn main() -> ! {
             clock: UtcClock::new(),
             period: 0,
             state: RecState::Idle,
-            next_slot: 0,
-            busy_slot: None,
-            done: None,
-            missed: 0,
-            stage_len: 0,
-            slow_writes: 0,
+            owed: 0,
+            end_pending: None,
             late: 0,
             clipped: 0,
-            flash_writes: 0,
-            flash_max_us: 0,
+            lost: 0,
             isr_max_us: 0,
             isr_count: 0,
             level: None,
@@ -667,7 +1196,6 @@ fn main() -> ! {
         }
     }
 
-    let store: &'static mut [f32] = unsafe { &mut *addr_of_mut!(STORE) };
     let mut st = Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new() };
     let mut ch: u8 = 0;
     let mut running = false;
@@ -675,24 +1203,31 @@ fn main() -> ! {
     let mut last: Option<Done> = None;
     let mut line = String::new();
     let mut was_open = false;
+    let mut sd_msg = String::from("starting");
+    let t_boot = timer_us();
 
     loop {
         b.poll();
+        pump();
         let now = timer_us();
 
-        // ---- a finished capture: decode it ----
-        let done = with_rx(|r| {
-            let d = r.done.take();
-            if let Some(d) = d {
-                r.busy_slot = Some(d.slot);
-            }
-            d
-        });
-        if let Some(d) = done {
-            led(true);
-            let pcm: &'static [u8] = unsafe {
-                core::slice::from_raw_parts((XIP_BASE + CAP_BASE + d.slot * slot_bytes(d.period)) as *const u8, d.bytes as usize)
+        // ---- the SD card, once USB is up (making the files the first time takes a while) ----
+        if card.is_some() && now - t_boot > 1_500_000 {
+            let c = card.take().unwrap();
+            sd_msg = match sd_start(&mut b, c, peri_hz) {
+                Ok(()) => {
+                    let s = sd().unwrap();
+                    format!("{} MB, Q65AUDIO.PCM + Q65SPEC.TMP ready ({})", s.card_mb, s.pieces)
+                }
+                Err(e) => format!("NOT READY ({}); check it and restart", e),
             };
+            b.print(&format!("-- SD card: {}", sd_msg));
+        }
+
+        // ---- a finished capture: decode it ----
+        if let Some(d) = wr().pending.take() {
+            wr().busy = Some(d.slot);
+            led(true);
             let cfg = RxConfig {
                 period_s: d.period,
                 submode: st.submode,
@@ -700,38 +1235,12 @@ fn main() -> ! {
                 fmax: st.fmax,
                 expect: st.expect.iter().map(|e| e.1).collect(),
             };
-            let r = decode_rx(&mut b, pcm, &cfg, store);
-            with_rx(|r| r.busy_slot = None);
+            let src = SdPcm::new(d.slot * SLOT_BYTES, d.bytes as usize / 2);
+            let mut store = SdStore { ncols: 0, nrows: 0, dropped: Cell::new(0) };
+            let r = decode_rx(&mut b, &src, &mut store, &cfg);
+            wr().busy = None;
             led(false);
-            let mut s = String::from("RX ");
-            let _ = hms(d.utc_s * 1_000_000, &mut s);
-            s.truncate(s.len() - 4); // no milliseconds
-            let _ = write!(s, " Q65-{}  ", st.mode());
-            match &r.decoded {
-                Some(x) => {
-                    let _ = write!(
-                        s,
-                        "{}  {:.0} Hz  dt {:.2} s  snr {:.1} dB{}",
-                        x.text,
-                        x.freq_hz,
-                        x.dt_s,
-                        x.snr_db,
-                        if r.template { "  (T)" } else { "" }
-                    );
-                }
-                None => s.push_str("no decode"),
-            }
-            let _ = write!(s, "  [{:.1} s]", r.ms as f32 / 1000.0);
-            if d.slow_writes > 0 || d.late > 0 {
-                let _ = write!(s, "  AUDIO GAPS: slow flash writes {}, late {}", d.slow_writes, d.late);
-            }
-            if d.clipped > 0 {
-                let _ = write!(s, "  clipped {}", d.clipped);
-            }
-            if r.store_dropped > 0 {
-                let _ = write!(s, "  spill store too small ({} rows)", r.store_dropped);
-            }
-            b.print(&s);
+            print_rx(&mut b, &st, &d, &r, store.dropped.get());
             last = Some(d);
             continue;
         }
@@ -770,7 +1279,7 @@ fn main() -> ! {
         // ---- commands ----
         let open = b.serial.dtr();
         if open && !was_open {
-            menu(&mut b, &st, ch);
+            menu(&mut b, &st, ch, &sd_msg);
         }
         was_open = open;
         let mut buf = [0u8; 64];
@@ -826,28 +1335,34 @@ fn main() -> ! {
                 continue;
             }
             if cmd == "i" {
-                status(&mut b, &st, running);
-                if !fw_fits {
-                    b.print("!! the firmware overlaps the capture area of flash");
-                }
+                status(&mut b, &st, running, &sd_msg);
                 continue;
             }
             if cmd == "d" {
-                match last {
-                    Some(d) => {
-                        with_rx(|r| r.busy_slot = Some(d.slot));
-                        let pcm: &[u8] = unsafe {
-                            core::slice::from_raw_parts((XIP_BASE + CAP_BASE + d.slot * slot_bytes(d.period)) as *const u8, d.bytes as usize)
-                        };
+                match (last, sd()) {
+                    (Some(d), Some(sd)) => {
+                        wr().busy = Some(d.slot);
                         b.print(&format!("DATA {} {}", d.bytes, d.utc_s));
-                        for chunk in pcm.chunks(512) {
-                            b.write_all(chunk);
+                        let mut blk = [0u8; 512];
+                        let mut at = 0u32;
+                        while at < d.bytes {
+                            let n = (d.bytes - at).min(512) as usize;
+                            let r = sd
+                                .vm
+                                .file_seek_from_start(sd.audio, d.slot * SLOT_BYTES + at)
+                                .and_then(|_| sd.vm.read(sd.audio, &mut blk[..n]));
+                            if let Err(e) = r {
+                                sd_error("dump read", e);
+                            }
+                            b.write_all(&blk[..n]);
+                            pump();
+                            at += n as u32;
                         }
                         b.print("");
-                        b.print(&format!("END slow_writes={} late={} clipped={}", d.slow_writes, d.late, d.clipped));
-                        with_rx(|r| r.busy_slot = None);
+                        b.print(&format!("END lost={} late={} clipped={}", d.lost, d.late, d.clipped));
+                        wr().busy = None;
                     }
-                    None => b.print("?? no capture yet"),
+                    _ => b.print("?? no capture yet"),
                 }
                 continue;
             }
@@ -869,16 +1384,13 @@ fn main() -> ! {
                 continue;
             }
             if cmd == "g" {
-                if !fw_fits {
-                    b.print("!! the firmware overlaps the capture area of flash");
+                if sd().is_none() {
+                    b.print(&format!("?? SD card: {}", sd_msg));
                 } else if !with_rx(|r| r.clock.is_synced()) {
                     b.print("?? the clock is not synced (q65time.ps1 -Sync, or s then t<utc_us> <timer_us>)");
                 } else {
                     let p = st.period;
-                    with_rx(|r| {
-                        r.period = p;
-                        r.next_slot %= n_slots(p);
-                    });
+                    with_rx(|r| r.period = p);
                     running = true;
                     b.print(&format!("-- decoding every Q65-{} period; any line but s, t, i, d stops", st.mode()));
                 }
@@ -889,7 +1401,6 @@ fn main() -> ! {
                     (Ok(p @ (15 | 30 | 60)), Some(c @ b'A'..=b'E')) => {
                         st.period = p;
                         st.submode = c - b'A';
-                        with_rx(|r| r.next_slot = 0);
                         b.print(&format!("-- mode Q65-{}", st.mode()));
                     }
                     _ => b.print("?? mode is period (15, 30, 60) and submode (A-E), e.g. m30B"),
@@ -929,10 +1440,10 @@ fn main() -> ! {
                 select_adc(ch);
                 b.print(&format!("-- input ADC{} ({})", ch, PIN_NAME[ch as usize]));
             } else if cmd.is_empty() {
-                menu(&mut b, &st, ch);
+                menu(&mut b, &st, ch, &sd_msg);
             } else {
                 b.print(&format!("?? {}", cmd));
-                menu(&mut b, &st, ch);
+                menu(&mut b, &st, ch, &sd_msg);
             }
         }
     }

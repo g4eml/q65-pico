@@ -136,17 +136,20 @@ fn rx_files(args: &[String]) {
         let pcm: &'static [u8] = Box::leak(read_wav_8k(f).into_boxed_slice());
         let base = CUR.load(Ordering::Relaxed);
         PEAK.store(base, Ordering::Relaxed);
-        let r = q65bench::decode_rx(&mut p, pcm, &cfg, &mut store);
+        let src = q65bench::PcmI16::new(pcm);
+        let mut st = q65bench::RamStore::new(&mut store);
+        let r = q65bench::decode_rx(&mut p, &src, &mut st, &cfg);
+        let (store_bytes, store_dropped) = (st.peak * 4, st.dropped);
         let name = f.rsplit('/').next().unwrap_or(f);
         match &r.decoded {
             Some(d) => {
                 decoded += 1;
                 println!("{name}: {} {:.0} Hz dt {:.2} snr {:.1}{}  heap {} B, store {} B{}", d.text, d.freq_hz, d.dt_s, d.snr_db,
-                    if r.template { " (T)" } else { "" }, PEAK.load(Ordering::Relaxed) - base, r.store_bytes,
-                    if r.store_dropped > 0 { " DROPPED" } else { "" });
+                    if r.template { " (T)" } else { "" }, PEAK.load(Ordering::Relaxed) - base, store_bytes,
+                    if store_dropped > 0 { " DROPPED" } else { "" });
             }
-            None => println!("{name}: no decode  heap {} B, store {} B{}", PEAK.load(Ordering::Relaxed) - base, r.store_bytes,
-                if r.store_dropped > 0 { " DROPPED" } else { "" }),
+            None => println!("{name}: no decode  heap {} B, store {} B{}", PEAK.load(Ordering::Relaxed) - base, store_bytes,
+                if store_dropped > 0 { " DROPPED" } else { "" }),
         }
     }
     println!("== {} of {} decoded", decoded, files.len());
