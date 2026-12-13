@@ -15,7 +15,7 @@
 //! SD card on SPI1: SCK GPIO10, card's DI (MOSI) GPIO11, card's DO (MISO) GPIO12, CS GPIO22.  FAT16
 //! or FAT32, first partition; the two files are made (4.2 MB) the first time.
 //!
-//! Time comes from the USB serial port for now (a GPS later): the same `s` / `t` sync as the
+//! Time comes from a GPS (NMEA + PPS) or the USB serial port: the same `s` / `t` sync as the
 //! capture firmware (tools/q65time.ps1, tools/q65rx.ps1).
 //!
 //! Settings (mode, search range, expected messages, input, auto start, clock rate) are kept in the
@@ -34,6 +34,7 @@
 //!   d             send the last capture: `DATA <bytes> <unix s>`, the bytes, `END`
 //!   l             level meter once a second (Enter stops it)
 //!   aN            ADC input N: 0 = GPIO26 (pin 31, the default), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34)
+//!   r             turn the LCD picture upside down
 //!   (s, t, i, d and the settings commands work while running; l stops with the next line)
 //!   Enter         the menu
 //! Each period gives one line: `RX hh:mm:ss <mode> <message> <freq> <dt> <snr> <decode time>`, or
@@ -44,6 +45,9 @@
 #![feature(alloc_error_handler)]
 
 extern crate alloc;
+
+#[path = "../lcd.rs"]
+mod lcd;
 
 use alloc::format;
 use alloc::string::String;
@@ -66,6 +70,11 @@ use q65bench::dsp::{to_s16, Decimator, Level, FS_IN, FS_OUT};
 use q65bench::gps::{checksum_ok, parse_rmc};
 use q65bench::{codeword, decode_rx, Platform, RxConfig};
 use q65bench::{SampleSource, SpectraStore};
+use embedded_graphics::mono_font::{ascii::FONT_10X20, MonoTextStyleBuilder};
+use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
+use embedded_graphics::prelude::*;
+use embedded_graphics::text::{Baseline, Text};
+use lcd::Lcd;
 use rp235x_hal as hal;
 use usb_device::{class_prelude::*, prelude::*};
 use usbd_serial::SerialPort;
@@ -1053,6 +1062,7 @@ const SET_MAGIC: u32 = 0x5336_3551; // "Q65S"
 const SET_VERSION: u32 = 1;
 const SET_BYTES: usize = 256; // one flash page
 const PPM_MAGIC: u32 = 0x4d50_5051; // "QPPM"
+const LCD_MAGIC: u32 = 0x4443_4c51; // "QLCD"
 /// Save a newly measured clock rate when it differs from the kept one by more than this, ppm.
 const PPM_SAVE_STEP: f32 = 1.0;
 const MSG_MAX: usize = 39;
@@ -1094,7 +1104,7 @@ fn fnv1a(b: &[u8]) -> u32 {
 
 impl Settings {
     fn defaults() -> Self {
-        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 0, auto: false, ppm: None }
+        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 0, auto: false, ppm: None, rot: 1 }
     }
     fn to_bytes(&self) -> [u8; SET_BYTES] {
         let mut b = [0xFFu8; SET_BYTES];
@@ -1126,6 +1136,11 @@ impl Settings {
             let crc = fnv1a(&b[o..o + 8]);
             b[o + 8..o + 12].copy_from_slice(&crc.to_le_bytes());
         }
+        let o = end + 16;
+        b[o..o + 4].copy_from_slice(&LCD_MAGIC.to_le_bytes());
+        b[o + 4..o + 8].copy_from_slice(&(self.rot as u32).to_le_bytes());
+        let crc = fnv1a(&b[o..o + 8]);
+        b[o + 8..o + 12].copy_from_slice(&crc.to_le_bytes());
         b
     }
     /// The settings in flash, if there are valid ones.
@@ -1156,7 +1171,10 @@ impl Settings {
         let ppm = (get(o) == PPM_MAGIC && get(o + 8) == fnv1a(&b[o..o + 8]))
             .then(|| f32::from_bits(get(o + 4)))
             .filter(|p| p.abs() <= 500.0);
+        let o = end + 16;
+        let rot = if get(o) == LCD_MAGIC && get(o + 8) == fnv1a(&b[o..o + 8]) && get(o + 4) == 3 { 3 } else { 1 };
         Some(Settings {
+            rot,
             ppm,
             period,
             submode: submode as u8,
@@ -1187,6 +1205,7 @@ type Bus = hal::usb::UsbBus;
 struct Board {
     usb: UsbDevice<'static, Bus>,
     serial: SerialPort<'static, Bus>,
+    screen: Screen,
 }
 
 impl Board {
@@ -1228,6 +1247,170 @@ impl Platform for Board {
     fn idle(&mut self) {
         self.poll();
         pump();
+        self.screen.tick();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the LCD: 480 x 320 landscape, 48 x 16 characters of 10 x 20
+
+const COLS: usize = 48;
+const ROW_H: i32 = 20;
+/// The decode list: rows from this y down to the bottom.
+const LIST_Y: i32 = 80;
+const LIST_ROWS: usize = 12;
+const GREY: Rgb565 = Rgb565::new(14, 28, 14);
+const DARK: Rgb565 = Rgb565::new(5, 10, 5);
+const BAR_Y: u16 = 47;
+const BAR_H: u16 = 6;
+
+struct Screen {
+    lcd: Lcd,
+    /// Newest first.
+    list: Vec<(String, Rgb565)>,
+    /// What rows 0 and 1 show now (redrawn only when it changes).
+    shown: [(String, Rgb565); 2],
+    /// Timer second of the last update.
+    last_s: u64,
+    // set by the main code
+    mode: String,
+    running: bool,
+    decoding: bool,
+    /// Drawing time: longest update, and the total during the current / last decode.
+    draw_max_us: u32,
+    dec_draw_us: u32,
+    last_dec_draw_us: u32,
+}
+
+impl Screen {
+    fn new(lcd: Lcd) -> Self {
+        let mut s = Screen {
+            lcd,
+            list: Vec::new(),
+            shown: [(String::new(), Rgb565::BLACK), (String::new(), Rgb565::BLACK)],
+            last_s: u64::MAX,
+            mode: String::new(),
+            running: false,
+            decoding: false,
+            draw_max_us: 0,
+            dec_draw_us: 0,
+            last_dec_draw_us: 0,
+        };
+        s.last_s = u64::MAX;
+        s
+    }
+
+    fn set_decoding(&mut self, on: bool) {
+        if on {
+            self.dec_draw_us = 0;
+        } else {
+            self.last_dec_draw_us = self.dec_draw_us;
+        }
+        self.decoding = on;
+        self.last_s = u64::MAX;
+        self.tick();
+    }
+
+    fn text(&mut self, row_y: i32, s: &str, c: Rgb565) {
+        let style = MonoTextStyleBuilder::new().font(&FONT_10X20).text_color(c).background_color(Rgb565::BLACK).build();
+        let mut t = String::from(s);
+        t.truncate(COLS);
+        while t.len() < COLS {
+            t.push(' ');
+        }
+        let _ = Text::with_baseline(&t, Point::new(0, row_y), style, Baseline::Top).draw(&mut self.lcd);
+    }
+
+    /// Everything, after a clear (start, rotation).
+    fn redraw(&mut self) {
+        let (w, h) = (self.lcd.width(), self.lcd.height());
+        self.lcd.fill_rect(0, 0, w, h, Rgb565::BLACK);
+        self.shown = [(String::new(), Rgb565::BLACK), (String::new(), Rgb565::BLACK)];
+        let head = format!("{:<9}{:<23}{:>4} {:>5} {:>3}", "UTC", "Message", "Hz", "DT", "dB");
+        self.text(LIST_Y - ROW_H - 2, &head, GREY);
+        self.draw_list();
+        self.last_s = u64::MAX;
+        self.tick();
+    }
+
+    fn draw_list(&mut self) {
+        for i in 0..LIST_ROWS {
+            let (t, c) = self.list.get(i).cloned().unwrap_or((String::new(), Rgb565::BLACK));
+            self.text(LIST_Y + i as i32 * ROW_H, &t, c);
+        }
+    }
+
+    fn add(&mut self, line: String, c: Rgb565) {
+        self.list.insert(0, (line, c));
+        self.list.truncate(LIST_ROWS);
+        self.draw_list();
+    }
+
+    fn set_row(&mut self, i: usize, t: String, c: Rgb565) {
+        if self.shown[i].0 != t || self.shown[i].1 != c {
+            self.text(i as i32 * (ROW_H + 2), &t, c);
+            self.shown[i] = (t, c);
+        }
+    }
+
+    /// Once a second: the clock, the time source, the period bar.
+    fn tick(&mut self) {
+        let now = timer_us();
+        if now / 1_000_000 == self.last_s {
+            return;
+        }
+        self.last_s = now / 1_000_000;
+        self.update(now);
+        let us = (timer_us() - now) as u32;
+        self.draw_max_us = self.draw_max_us.max(us);
+        if self.decoding {
+            self.dec_draw_us += us;
+        }
+    }
+
+    fn update(&mut self, now: u64) {
+        let (utc, gps_time, ppm) = with_rx(|r| (r.clock.utc_us(now), r.gps.has_time(now), r.clock.ppm()));
+        let mut r0 = String::new();
+        match utc {
+            Some(u) => {
+                let _ = hms(u, &mut r0);
+                r0.truncate(8);
+            }
+            None => r0.push_str("--:--:--"),
+        }
+        let state = if self.decoding {
+            "decoding"
+        } else if self.running {
+            "running"
+        } else {
+            "stopped"
+        };
+        let _ = write!(r0, " UTC   Q65-{}   {}", self.mode, state);
+        self.set_row(0, r0, Rgb565::WHITE);
+
+        let (r1, c1) = if sd().is_none() {
+            (String::from("SD card not ready"), Rgb565::RED)
+        } else if gps_time {
+            (format!("GPS time (PPS)   rate {:+.2} ppm", ppm), Rgb565::GREEN)
+        } else if utc.is_some() {
+            // time from the PC: nothing to say
+            (String::new(), Rgb565::BLACK)
+        } else {
+            (String::from("NO TIME: waiting for GPS or PC sync"), Rgb565::RED)
+        };
+        self.set_row(1, r1, c1);
+
+        // how far through the period
+        let w = self.lcd.width();
+        let done = match (utc, self.running) {
+            (Some(u), true) => {
+                let p = self.mode.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<i64>().unwrap_or(30) * 1_000_000;
+                (u.rem_euclid(p) * w as i64 / p) as u16
+            }
+            _ => 0,
+        };
+        self.lcd.fill_rect(0, BAR_Y, done, BAR_H, Rgb565::new(0, 32, 31));
+        self.lcd.fill_rect(done, BAR_Y, w - done, BAR_H, DARK);
     }
 }
 
@@ -1344,6 +1527,8 @@ struct Settings {
     /// The timer's rate error measured last time, ppm (kept after the settings' checksum, so
     /// settings written before it was added still load).
     ppm: Option<f32>,
+    /// LCD rotation, 1 or 3 (landscape either way up).
+    rot: u8,
 }
 
 impl Settings {
@@ -1376,12 +1561,18 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
     b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
     b.print("  i  status    d  send the last capture    l  level meter    a0/a1/a2  input GPIO26/27/28");
+    b.print("  r     turn the display picture upside down");
     if let Some(f) = last_fault() {
         b.print(&f);
     }
 }
 
 fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
+    b.print(&format!(
+        "-- display: longest update {:.1} ms; {:.0} ms of drawing during the last decode",
+        b.screen.draw_max_us as f32 / 1000.0,
+        b.screen.last_dec_draw_us as f32 / 1000.0
+    ));
     let (clock, isr, cnt) = with_rx(|r| (r.clock, r.isr_max_us, r.isr_count));
     let now = timer_us();
     let mut s = format!(
@@ -1495,6 +1686,26 @@ fn print_rx(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::RxResult, drop
         let _ = write!(s, "  spill file too small ({} rows)", dropped);
     }
     b.print(&s);
+
+    let mut tm = String::new();
+    let _ = hms(d.utc_s * 1_000_000, &mut tm);
+    tm.truncate(8);
+    // only decodes go on the screen
+    if let Some(x) = &r.decoded {
+        let (line, c) = (
+            format!(
+                "{} {:<22.22} {:>4.0} {:>+5.1} {:>3.0}{}",
+                tm,
+                x.text,
+                x.freq_hz,
+                x.dt_s - tx0,
+                x.snr_db,
+                if r.template { "T" } else { "" }
+            ),
+            if r.template { Rgb565::YELLOW } else { Rgb565::GREEN },
+        );
+        b.screen.add(line, c);
+    }
 }
 
 #[hal::entry]
@@ -1523,6 +1734,13 @@ fn main() -> ! {
     let mut smps_ps = pins.gpio23.into_push_pull_output();
     use embedded_hal::digital::OutputPin;
     let _ = smps_ps.set_high();
+    // LCD and touch controller on the SD card's SPI bus: both deselected before the card starts
+    let _lcd_dc = pins.gpio8.into_push_pull_output_in_state(hal::gpio::PinState::Low);
+    let _lcd_cs = pins.gpio9.into_push_pull_output_in_state(hal::gpio::PinState::High);
+    let _lcd_rst = pins.gpio15.into_push_pull_output_in_state(hal::gpio::PinState::High);
+    let _touch_cs = pins.gpio16.into_push_pull_output_in_state(hal::gpio::PinState::High);
+    let _lcd_bl = pins.gpio18.into_push_pull_output_in_state(hal::gpio::PinState::Low);
+    let loaded = Settings::load();
 
     let _adc = hal::Adc::new(pac.ADC, &mut pac.RESETS);
     let _adc_pin0 = hal::adc::AdcPin::new(pins.gpio26.into_floating_input()).unwrap();
@@ -1550,6 +1768,8 @@ fn main() -> ! {
         let _ = spi.write(&[0xFF; 10]);
         let _ = spi.flush();
     }
+    // the LCD, before USB starts (its reset takes about 0.45 s)
+    let lcd = Lcd::new(loaded.as_ref().map_or(1, |s| s.rot));
     let sd_dev: SdDev = ExclusiveDevice::new(spi, cs, timer).unwrap();
     // CRC off (the SPI-mode default): the test card rejects CMD59; sd_start checks a block instead
     let mut card = Some(SdCard::new_with_options(sd_dev, timer, AcquireOpts { use_crc: false, acquire_retries: 50 }));
@@ -1574,7 +1794,7 @@ fn main() -> ! {
         .unwrap()
         .device_class(2)
         .build();
-    let mut b = Board { usb, serial };
+    let mut b = Board { usb, serial, screen: Screen::new(lcd) };
 
     start_adc_dma();
     unsafe {
@@ -1642,7 +1862,7 @@ fn main() -> ! {
             flush: r::flash_flush_cache::ptr(),
         });
     }
-    let (mut st, from_flash) = match Settings::load() {
+    let (mut st, from_flash) = match loaded {
         Some(s) => (s, true),
         None => (Settings::defaults(), false),
     };
@@ -1650,6 +1870,8 @@ fn main() -> ! {
     if let Some(p) = st.ppm {
         with_rx(|r| r.clock.set_rate(p as f64));
     }
+    b.screen.mode = st.mode();
+    b.screen.redraw();
     let mut running = false;
     let mut said_waiting = false;
     let mut metering = false;
@@ -1705,6 +1927,7 @@ fn main() -> ! {
         if let Some(d) = wr().pending.take() {
             wr().busy = Some(d.slot);
             led(true);
+            b.screen.set_decoding(true);
             let cfg = RxConfig {
                 period_s: d.period,
                 submode: st.submode,
@@ -1717,6 +1940,7 @@ fn main() -> ! {
             let r = decode_rx(&mut b, &src, &mut store, &cfg);
             wr().busy = None;
             led(false);
+            b.screen.set_decoding(false);
             print_rx(&mut b, &st, &d, &r, store.dropped.get());
             last = Some(d);
             continue;
@@ -1748,6 +1972,12 @@ fn main() -> ! {
                 ));
             }
         }
+
+        if b.screen.running != running {
+            b.screen.running = running;
+            b.screen.last_s = u64::MAX;
+        }
+        b.screen.tick();
 
         // heartbeat: one flash every 2 s, two while running
         let ph = now % 2_000_000;
@@ -1933,6 +2163,12 @@ fn main() -> ! {
                         None => b.print(&format!("?? cannot encode {}", msg)),
                     }
                 }
+            } else if cmd == "r" {
+                st.rot = if st.rot == 3 { 1 } else { 3 };
+                b.screen.lcd.set_rotation(st.rot);
+                b.screen.redraw();
+                changed = true;
+                b.print(&format!("-- display rotation {}", st.rot));
             } else if cmd == "l" {
                 b.print("-- level meter: aim for band noise of about 20-100 mV rms (-35 to -20 dBFS) and no CLIPPING;");
                 b.print("   dc should sit near 1.65 V.  Enter stops it.");
@@ -1948,6 +2184,10 @@ fn main() -> ! {
             } else {
                 b.print(&format!("?? {}", cmd));
                 menu(&mut b, &st, &sd_msg);
+            }
+            if changed {
+                b.screen.mode = st.mode();
+                b.screen.last_s = u64::MAX;
             }
             if changed && st.save() {
                 b.print("-- settings saved in flash");

@@ -144,7 +144,8 @@ decode, then the tone-rank match of up to three expected messages. The time come
 SD card on SPI1: SCK GPIO10, the card's DI (MOSI) GPIO11, the card's DO (MISO) GPIO12 (pulled up),
 CS GPIO22. FAT16 or FAT32, with or without a partition table (Windows formats small cards without
 one). At start the firmware picks the fastest SPI clock that reads block 0 the same as at 400 kHz
-(25 MHz failed on the test board, 18 MHz works), checks a written block reads back, and makes two
+(25 MHz on the test board once the LCD and touch chip selects are held high; before that, with
+them floating, 25 MHz failed and 18 MHz was used), checks a written block reads back, and makes two
 files the first time: `Q65AUDIO.PCM` (3.6 MB: 4 slots of up to 58 s of 8 kHz s16 audio, readable on
 a PC as raw PCM) and `Q65SPEC.TMP` (512 KB: the decoder's spill store, as on the radio). Other
 files are left alone.
@@ -185,6 +186,26 @@ as most do: one that sends it before would put the clock, and DT, out by exactly
 Tested without a GPS so far (13 Dec 2026): the baud search cycles, no false PPS edges, PC sync
 unaffected.
 
+### Display
+
+The board's ILI9488 320 x 480 LCD (as its LovyanGFX setup: SPI1 shared with the SD card, CS
+GPIO9, DC GPIO8, RST GPIO15, backlight GPIO18; touch controller CS GPIO16, held high) runs in
+landscape, 48 x 16 characters of 10 x 20 (`firmware/src/lcd.rs`, drawn with `embedded-graphics`,
+18-bit colour at 37.5 MHz). Each display transfer saves SPI1's clock and format, sets its own, and
+puts the card's back afterwards, as the board's C++ `Bus_SPI_Shared` does; it draws only between
+card operations. The screen shows:
+
+- the UTC time, the mode and the state (running, decoding, stopped);
+- a second line only when there is something to say: green while the GPS has the time, red with
+  no time or no SD card (blank while the time is from the PC);
+- a bar for how far through the period it is;
+- the last 12 decodes, newest at the top: time, message, Hz, DT, SNR (green blind, yellow with `T`
+  a match of an expected message). Periods with no decode are not listed.
+
+`r` turns the picture upside down (kept in flash). The clock and bar are updated once a second,
+also during a decode: about 2% of the decode time (304 ms in a 13.5 s decode). The touch screen is
+not used yet.
+
 Each period gives one line:
 
 ```
@@ -217,7 +238,7 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses; [`decoder/README.md`](decoder/README.md) says where they come from |
 | `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser |
-| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS) |
+| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver |
 | `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `gps` tests the NMEA parser |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
