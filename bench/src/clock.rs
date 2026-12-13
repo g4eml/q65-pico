@@ -22,6 +22,8 @@ pub struct Clock {
     rate_utc: i64,
     /// Timer rate error: UTC advances (1 + ppm / 1e6) us per timer us.
     ppm: f64,
+    /// The rate was measured from syncs (not just given with [`Clock::set_rate`]).
+    measured: bool,
 }
 
 /// What a sync found.
@@ -42,7 +44,19 @@ impl Default for Clock {
 
 impl Clock {
     pub const fn new() -> Self {
-        Self { synced: false, base_timer: 0, base_utc: 0, rate_timer: 0, rate_utc: 0, ppm: 0.0 }
+        Self { synced: false, base_timer: 0, base_utc: 0, rate_timer: 0, rate_utc: 0, ppm: 0.0, measured: false }
+    }
+
+    /// Use a rate known from before (e.g. kept from an earlier run) until syncs measure one.
+    pub fn set_rate(&mut self, ppm: f64) {
+        if ppm.abs() <= MAX_PPM && !self.measured {
+            self.ppm = ppm;
+        }
+    }
+
+    /// Whether the rate in use was measured from syncs since start.
+    pub fn rate_measured(&self) -> bool {
+        self.measured
     }
 
     pub fn is_synced(&self) -> bool {
@@ -90,6 +104,7 @@ impl Clock {
                 let ppm = (dt_utc / dt_timer as f64 - 1.0) * 1e6;
                 if ppm.abs() <= MAX_PPM {
                     self.ppm = ppm;
+                    self.measured = true;
                     rate_updated = true;
                 }
                 self.rate_timer = timer_us;

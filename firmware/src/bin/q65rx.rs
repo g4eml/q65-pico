@@ -18,9 +18,9 @@
 //! Time comes from the USB serial port for now (a GPS later): the same `s` / `t` sync as the
 //! capture firmware (tools/q65time.ps1, tools/q65rx.ps1).
 //!
-//! Settings (mode, search range, expected messages, input, auto start) are kept in the last 4 KiB
-//! sector of flash: after `g` the receiver starts by itself at every power-up, as soon as the SD
-//! card is ready and it has the time (from the PC for now; a GPS later).  Changes apply from the
+//! Settings (mode, search range, expected messages, input, auto start, clock rate) are kept in the
+//! second-last 4 KiB sector of flash: after `g` the receiver starts by itself at every power-up, as
+//! soon as the SD card is ready and it has the time (from a GPS or the PC).  Changes apply from the
 //! next period and are saved at once.
 //!
 //! Commands (type them and press Enter):
@@ -1042,14 +1042,19 @@ fn sd_start(b: &mut Board, card: Card, peri_hz: u32) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// settings, kept in the last 4 KiB sector of flash
+// settings, kept in the second-last 4 KiB sector of flash
 
-/// Flash offset of the settings sector (the firmware is far below it).
-const SET_OFFS: u32 = 0x003F_F000;
+/// Flash offset of the settings sector (the firmware is far below it).  Not the last sector: every
+/// UF2 carries the RP2350-E10 workaround block for 0x10ffff00, which on 4 MB of flash lands at
+/// 0x3fff00 and so erases the last sector at each drag-and-drop flash.
+const SET_OFFS: u32 = 0x003F_E000;
 const XIP_BASE: u32 = 0x1000_0000;
 const SET_MAGIC: u32 = 0x5336_3551; // "Q65S"
 const SET_VERSION: u32 = 1;
 const SET_BYTES: usize = 256; // one flash page
+const PPM_MAGIC: u32 = 0x4d50_5051; // "QPPM"
+/// Save a newly measured clock rate when it differs from the kept one by more than this, ppm.
+const PPM_SAVE_STEP: f32 = 1.0;
 const MSG_MAX: usize = 39;
 
 /// Boot ROM flash functions, looked up before they are needed (the lookup code is in flash).
@@ -1089,7 +1094,7 @@ fn fnv1a(b: &[u8]) -> u32 {
 
 impl Settings {
     fn defaults() -> Self {
-        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 0, auto: false }
+        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 0, auto: false, ppm: None }
     }
     fn to_bytes(&self) -> [u8; SET_BYTES] {
         let mut b = [0xFFu8; SET_BYTES];
@@ -1114,6 +1119,13 @@ impl Settings {
         let end = 36 + 3 * (MSG_MAX + 1);
         let crc = fnv1a(&b[..end]);
         b[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+        if let Some(ppm) = self.ppm {
+            let o = end + 4;
+            b[o..o + 4].copy_from_slice(&PPM_MAGIC.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&ppm.to_bits().to_le_bytes());
+            let crc = fnv1a(&b[o..o + 8]);
+            b[o + 8..o + 12].copy_from_slice(&crc.to_le_bytes());
+        }
         b
     }
     /// The settings in flash, if there are valid ones.
@@ -1140,7 +1152,12 @@ impl Settings {
             let cw = codeword(&msg)?;
             expect.push((msg, cw));
         }
+        let o = end + 4;
+        let ppm = (get(o) == PPM_MAGIC && get(o + 8) == fnv1a(&b[o..o + 8]))
+            .then(|| f32::from_bits(get(o + 4)))
+            .filter(|p| p.abs() <= 500.0);
         Some(Settings {
+            ppm,
             period,
             submode: submode as u8,
             fmin: f32::from_bits(get(16)),
@@ -1324,6 +1341,9 @@ struct Settings {
     adc: u8,
     /// Decode every period from power-up, as soon as the clock and the SD card are ready.
     auto: bool,
+    /// The timer's rate error measured last time, ppm (kept after the settings' checksum, so
+    /// settings written before it was added still load).
+    ppm: Option<f32>,
 }
 
 impl Settings {
@@ -1343,6 +1363,10 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
         PIN_NAME[st.adc as usize],
         if st.auto { "on" } else { "off" },
         if st.expect.is_empty() { String::from("-") } else { st.expect.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(" / ") }
+    ));
+    b.print(&format!(
+        "  clock rate kept in flash: {}",
+        st.ppm.map_or(String::from("none yet (measured from two syncs a minute or more apart)"), |p| format!("{:+.2} ppm", p))
     ));
     b.print(&format!("  SD card: {}", sd_msg));
     b.print(&gps_status(timer_us()));
@@ -1623,6 +1647,9 @@ fn main() -> ! {
         None => (Settings::defaults(), false),
     };
     select_adc(st.adc);
+    if let Some(p) = st.ppm {
+        with_rx(|r| r.clock.set_rate(p as f64));
+    }
     let mut running = false;
     let mut said_waiting = false;
     let mut metering = false;
@@ -1649,6 +1676,16 @@ fn main() -> ! {
             };
             b.print(&format!("-- SD card: {}", sd_msg));
             b.print(if from_flash { "-- settings from flash" } else { "-- default settings (none in flash yet)" });
+        }
+
+        // ---- keep a newly measured clock rate for the next power-up ----
+        if let Some(p) = with_rx(|r| r.clock.rate_measured().then(|| r.clock.ppm() as f32)) {
+            if st.ppm.is_none_or(|k| (k - p).abs() > PPM_SAVE_STEP) {
+                st.ppm = Some(p);
+                if st.save() {
+                    b.print(&format!("-- clock rate {:+.2} ppm saved in flash", p));
+                }
+            }
         }
 
         // ---- auto start: as soon as the card and the clock are ready ----

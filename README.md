@@ -125,6 +125,10 @@ powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COM25 -Sync     # set
 powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COM25 -Every 60 # watch the drift
 ```
 
+The receiver keeps the measured rate in flash (saved when a new measurement differs by more than
+1 ppm) and uses it from power-up, so a single sync is enough: after one PC sync the clock was 0.017
+ms off the PC's 79 s later (without the rate it gains about 4 ms a minute).
+
 Test (13 Dec 2026): USB round trip 0.6 ms. This Pico's timer runs about 71 ppm fast against the
 PC. Before the rate was known it gained 4 ms in the first minute; after that the clock stayed within
 50 µs of the PC's between 30 s resyncs, and with no resync it drifted only 0.14 ms in 4.5 minutes.
@@ -155,8 +159,10 @@ resyncs the clock after each decode; it leaves the receiver running when it ends
 In a terminal the same commands work by hand (Enter shows the menu; `i` the status; `d` sends the
 last capture as `DATA` / `END` for checking on the PC; `h` halts).
 
-The settings (mode, search range, expected messages, input, auto start) are kept in the last 4 KiB
-sector of flash and saved whenever they change (only if they differ; they apply from the next
+The settings (mode, search range, expected messages, input, auto start, and the timer's measured
+rate error) are kept in the
+second-last 4 KiB sector of flash (not the last: the RP2350-E10 workaround block every UF2 carries,
+addressed to 0x10ffff00, lands there on 4 MB of flash and erases it at each flash) and saved whenever they change (only if they differ; they apply from the next
 period). After `g` the receiver starts by itself at every power-up, as soon as the SD card is ready
 and it has the time: there is no battery clock, so that is the GPS's first sync (a fix with PPS)
 or the first sync from the PC (`q65time.ps1 -Sync` is enough). `h` stops it and turns the auto start
