@@ -59,15 +59,63 @@ crashes it saves where (in the watchdog scratch registers), restarts, and the me
 During a decode a `... N s` line appears every 5 s. Each case also prints how fast one pass through
 its capture is read from flash, and how much of the decode time went on reading the capture.
 
+## Audio capture (`q65capture.uf2`)
+
+The second firmware samples one ADC input at 96 kHz, filters and decimates it to 8 kHz 16-bit (two
+FIR stages, flat to 3.2 kHz, about 80 dB down on everything that would fold into the band), and sends
+it over USB serial. The input is chosen with `a0` / `a1` / `a2`: GPIO26 (pin 31, the default), GPIO27
+(pin 32) or GPIO28 (pin 34). GPIO23 is driven high to put the Pico 2's regulator in PWM mode (less
+ripple). Front end: an input coupling capacitor and a half-rail bias network into the ADC pin, with the
+audio ground on AGND (pin 33).
+
+1. Copy `q65capture.uf2` to the Pico 2 (BOOTSEL). Check the level, either in a terminal (`a2` Enter
+   to pick the input, then `l` Enter; Enter stops it) or with the script:
+
+   ```
+   powershell -ExecutionPolicy Bypass -File q65level.ps1 -Port COM25 -Adc 2 -Lines 6
+   ```
+
+   Each line: DC at the pin (about 1.65 V with a working bias), rms and peak level, raw ADC range,
+   50/100/150 Hz hum, sample rate. Aim for band noise of about 20 to 100 mV rms (−35 to −20 dBFS)
+   with no CLIPPING. A strong steady signal can dominate the rms; then judge the noise from a
+   recording.
+2. Close the terminal and record periods (no installs needed):
+
+   ```
+   powershell -ExecutionPolicy Bypass -File q65capture.ps1 -Port COM25 -Adc 2 -Period 30 -Count 10
+   ```
+
+   At each UTC period boundary it asks for `Period − 2` seconds of audio and saves
+   `captures\YYYYMMDD_HHMMSS.wav`, then prints the Pico's `END` line (dropped bytes, late ring reads,
+   largest ring lag, clipped samples, sample rate). The PC clock sets the timing, so keep it
+   synchronised.
+3. Decode the files with the radio app's decoder (`expect=` message optional):
+
+   ```
+   hostcheck/target/release/hostcheck decode --period 30 --sub B --expect "CQ GB3MHZ JO02" captures/*.wav
+   ```
+
+`hostcheck dsp` tests the capture signal path on the PC: tone response, the level meter, and stored
+captures turned into 96 kHz 12-bit ADC samples, filtered and decoded.
+
+First test (13 Dec 2026, Pico 2 on GPIO28, a simulated GB3MHZ Q65-30B signal through the IC-9700):
+20 periods recorded with nothing dropped, no clipping, no late reads and 96 000 Hz throughout. With
+the simulator's frequency drift fixed, 5 of 5 Q65 periods decoded blind (before, both the Pico chain
+and the IC-9700 decoded 2 of 5). Band noise was about −45 dBFS, so about 10 dB more audio would give
+more margin.
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses; [`decoder/README.md`](decoder/README.md) says where they come from |
 | `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log |
-| `firmware/` | Pico 2 firmware (rp235x-hal, USB serial) |
+| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture |
 | `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
+| `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
+| `tools/q65capture.ps1` | Windows script: records Q65 periods from the capture firmware as WAV files |
+| `tools/q65level.ps1` | Windows script: prints a few seconds of the capture firmware's level meter |
 | `tools/sync-decoder.sh` | refreshes `decoder/` from an icap-sdk checkout |
 | `data/` | the captures: raw s16 mono at 8 kHz |
 
@@ -83,6 +131,7 @@ Needs rustup (the pinned nightly and the `thumbv8m.main-none-eabihf` target are 
 ```sh
 cd firmware && cargo build --release && cd ..
 python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/q65pico-bench q65bench.uf2
+python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/capture q65capture.uf2
 
 cd hostcheck && cargo run --release        # PC run of the same cases (-v for the stage log)
 ```

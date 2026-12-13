@@ -742,6 +742,7 @@ dependencies = [
  "cortex-m",
  "cortex-m-rt",
  "embedded-alloc",
+ "embedded-hal 1.0.0",
  "q65bench",
  "rp235x-hal",
  "usb-device",
