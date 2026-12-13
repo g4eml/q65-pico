@@ -7,6 +7,37 @@ The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (
 - `q65capture.uf2`: audio from the ADC, sent to the PC as WAV files ([Audio capture](#audio-capture-q65captureuf2));
 - `q65rx.uf2`: the receiver: captures every period to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2)).
 
+## Quick start (the receiver)
+
+1. **Hardware**: a Pico 2 with
+   - the receiver's audio into GPIO28 (pin 34): a coupling capacitor and a half-rail bias network,
+     with audio ground on AGND (pin 33) ([Audio capture](#audio-capture-q65captureuf2));
+   - an SD card on SPI1 ([Receiver](#receiver-q65rxuf2));
+   - optionally: the ILI9488 LCD with XPT2046 touch on the same SPI1 ([Display](#display)), and a GPS
+     with PPS on UART1 ([GPS](#gps)).
+2. **Build** (prerequisites under [Build](#build): rustup, a C linker for the PC, Python 3):
+
+   ```sh
+   cd firmware && cargo build --release && cd ..
+   python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/q65rx q65rx.uf2
+   ```
+
+3. **Flash**: hold BOOTSEL, plug the Pico in, and copy `q65rx.uf2` to the `RP2350` drive. It appears
+   as a USB serial COM port.
+4. **Set the time**, unless a GPS with a fix and PPS is connected (Windows, from `tools/`):
+   `powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COMn -Sync`.
+5. **Set it up and start it**, from the touch screen or a serial terminal:
+   - touch screen: the first touch starts the touch calibration (three crosses); then use Menu →
+     Settings: period and submode, CW ID, Start;
+   - serial terminal: Enter shows the menu; for example `m30B`, `xCQ GB3MHZ JO02` (an expected
+     message), `w1` (CW ID), then `g` to start.
+
+   Or run `q65rx.ps1 -Port COMn -Mode 30B -Expect "CQ GB3MHZ JO02"` to do both of the last two steps
+   and log the decodes.
+
+The settings are kept in flash. After `g` it starts by itself at each power-up, as soon as it has
+the time.
+
 ## Cases
 
 All are decoded at 8 kHz with a 600–1800 Hz search, using the radio app's method: a blind decode,
