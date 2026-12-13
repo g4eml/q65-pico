@@ -366,6 +366,15 @@ fn clock_test() {
         ok &= b == want;
         println!("   next {}s boundary after {} us: {} us {}", p, u, b, if b == want { "ok" } else { "FAIL" });
     }
+    // a hand setting keeps the rate, and the next sync does not measure one across it
+    let ppm = c.ppm();
+    c.set(t0_utc + 5_000_000_000, timer_at(4_000_000_000));
+    let r = c.sync(t0_utc + 4_100_000_000, timer_at(4_100_000_000));
+    println!("   set by hand, synced 100 s later: {:.2} ppm (measured: {})", r.ppm, r.rate_updated);
+    ok &= !r.rate_updated && r.ppm == ppm;
+    let r = c.sync(t0_utc + 4_200_000_000, timer_at(4_200_000_000));
+    println!("   and 100 s after that: {:.2} ppm (measured: {})", r.ppm, r.rate_updated);
+    ok &= r.rate_updated && (r.ppm.abs() - 37.0).abs() < 0.5;
     let mut s = String::new();
     hms(t0_utc + 3_723_456_000, &mut s).unwrap();
     println!("   hms: {s}");

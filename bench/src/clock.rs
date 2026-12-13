@@ -24,6 +24,8 @@ pub struct Clock {
     ppm: f64,
     /// The rate was measured from syncs (not just given with [`Clock::set_rate`]).
     measured: bool,
+    /// rate_timer / rate_utc hold a real sync (not cleared by a [`Clock::set`]).
+    rate_ref: bool,
 }
 
 /// What a sync found.
@@ -44,7 +46,7 @@ impl Default for Clock {
 
 impl Clock {
     pub const fn new() -> Self {
-        Self { synced: false, base_timer: 0, base_utc: 0, rate_timer: 0, rate_utc: 0, ppm: 0.0, measured: false }
+        Self { synced: false, base_timer: 0, base_utc: 0, rate_timer: 0, rate_utc: 0, ppm: 0.0, measured: false, rate_ref: false }
     }
 
     /// Use a rate known from before (e.g. kept from an earlier run) until syncs measure one.
@@ -90,13 +92,23 @@ impl Clock {
         Some((self.base_timer as i64 + (du / (1.0 + self.ppm * 1e-6)) as i64).max(0) as u64)
     }
 
+    /// Set the clock by hand (UTC `utc_us` at timer `timer_us`): keeps the rate in use, and the
+    /// next sync does not measure a rate across this rough setting.
+    pub fn set(&mut self, utc_us: i64, timer_us: u64) {
+        self.synced = true;
+        self.base_timer = timer_us;
+        self.base_utc = utc_us;
+        self.rate_ref = false;
+    }
+
     /// UTC was `utc_us` when the timer read `timer_us`.
     pub fn sync(&mut self, utc_us: i64, timer_us: u64) -> SyncReport {
         let error_us = self.utc_us(timer_us).map(|c| c - utc_us);
         let mut rate_updated = false;
-        if !self.synced {
+        if !self.synced || !self.rate_ref {
             self.rate_timer = timer_us;
             self.rate_utc = utc_us;
+            self.rate_ref = true;
         } else {
             let dt_timer = timer_us.saturating_sub(self.rate_timer);
             if dt_timer >= MIN_RATE_INTERVAL_US {

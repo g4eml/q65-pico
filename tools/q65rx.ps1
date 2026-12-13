@@ -15,7 +15,7 @@
     powershell -ExecutionPolicy Bypass -File q65rx.ps1 -Port COM25 -Adc 2 -Mode 30B -Expect "CQ GB3MHZ JO02"
 
 .PARAMETER Port      The Pico's COM port.
-.PARAMETER Adc       ADC input: 0 = GPIO26 (pin 31), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34).
+.PARAMETER Adc       ADC input: 0 = GPIO26 (pin 31), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34, the default).
 .PARAMETER Mode      Period and submode, e.g. 30B, 60D, 15C.
 .PARAMETER FMin      Lowest frequency searched, Hz.
 .PARAMETER FMax      Highest frequency searched, Hz.
@@ -27,7 +27,7 @@
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Port,
-    [ValidateRange(0, 2)][int]$Adc = 0,
+    [ValidateRange(0, 2)][int]$Adc = 2,
     [ValidatePattern('^(15|30|60)[A-Ea-e]$')][string]$Mode = "30B",
     [int]$FMin = 600,
     [int]$FMax = 1800,

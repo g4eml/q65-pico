@@ -151,14 +151,22 @@ a PC as raw PCM) and `Q65SPEC.TMP` (512 KB: the decoder's spill store, as on the
 files are left alone.
 
 ```
-powershell -ExecutionPolicy Bypass -File q65rx.ps1 -Port COM28 -Adc 2 -Mode 30B -Expect "CQ GB3MHZ JO02"
+powershell -ExecutionPolicy Bypass -File q65rx.ps1 -Port COM28 -Mode 30B -Expect "CQ GB3MHZ JO02"
 ```
 
 The script syncs the Pico's clock, sends the settings (input, mode, search range `-FMin`/`-FMax`,
 expected messages), starts it with `g`, prints each decode line and appends it to `q65rx.log`, and
 resyncs the clock after each decode; it leaves the receiver running when it ends (`-Halt` stops it).
 In a terminal the same commands work by hand (Enter shows the menu; `i` the status; `d` sends the
-last capture as `DATA` / `END` for checking on the PC; `h` halts).
+last capture as `DATA` / `END` for checking on the PC; `h` halts; `z` sets the clock to 00:00:00
+by hand, keeping the date if it had one). The receiver's input is GPIO28 (ADC2) unless `a0` / `a1`
+says otherwise.
+
+DT is shown as WSJT-X shows it, from the nominal TX start, and the capture starts on the period
+boundary as in WSJT-X and the radio app, so a signal that starts before the boundary (DT below
+about −0.5 s in a 30 s period) loses its first symbols and decodes only as a `T` match, if at all.
+WSJT-X searches DT −1.0 to +1.0 s (+5.5 s with its EME delay option); the decoder here searches up
+to +3.5 s, as far as the capture reaches (it ends 2 s before the period does).
 
 The settings (mode, search range, expected messages, input, auto start, and the timer's measured
 rate error) are kept in the
@@ -200,11 +208,27 @@ card operations. The screen shows:
   no time or no SD card (blank while the time is from the PC);
 - a bar for how far through the period it is;
 - the last 12 decodes, newest at the top: time, message, Hz, DT, SNR (green blind, yellow with `T`
-  a match of an expected message). Periods with no decode are not listed.
+  a match of an expected message). Periods with no decode are not listed;
+- a Menu button at the top right.
 
 `r` turns the picture upside down (kept in flash). The clock and bar are updated once a second,
-also during a decode: about 2% of the decode time (304 ms in a 13.5 s decode). The touch screen is
-not used yet.
+also during a decode: about 2% of the decode time (304 ms in a 13.5 s decode).
+
+Touch (XPT2046, `firmware/src/touch.rs`, the filtering of the board's C++ `Touch_XPT2046_Filtered`:
+7 samples, medians, a pressure threshold, 50 ms hold) is read every 30 ms, about 0.2 ms each time,
+at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; the selected buttons
+green): Start / Stop, period 15 / 30 / 60 s, submode A to E, Manual Sync (the clock to 00:00:00 at
+the tap, as `z`), Flip display, Calibrate touch, and Back. The buttons send the serial commands
+(`g`, `h`, `m30B`, `z`, `r`), so the settings are saved the same way; a change during a decode shows
+at once and applies after the decode. The input is not on the screen (GPIO28 unless changed by
+serial).
+
+Calibration: until there is one, the main page says "Touch the screen to calibrate it" and any touch
+starts it: three crosses (top left, top right, bottom left). The result is kept in flash (sent as
+`cal R S X0 X1 Y0 Y1`, which can also be typed) and follows the picture when it is flipped.
+
+A hand-set clock (Manual Sync, `z`) keeps the measured rate, and the next sync from the PC only sets
+the time: a rate is measured again from the sync after that.
 
 Each period gives one line:
 
@@ -238,7 +262,7 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses; [`decoder/README.md`](decoder/README.md) says where they come from |
 | `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser |
-| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver |
+| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver, `src/touch.rs` the XPT2046 touch driver |
 | `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `gps` tests the NMEA parser |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |

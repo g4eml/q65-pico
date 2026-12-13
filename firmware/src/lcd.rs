@@ -23,9 +23,10 @@ pub const PIN_RST: u32 = 15;
 pub const PIN_TOUCH_CS: u32 = 16;
 pub const PIN_BL: u32 = 18;
 
-/// SPI clock = clk_peri / (CPSR * (1 + SCR)): 150 MHz / 4 = 37.5 MHz.
+/// SPI clock = clk_peri / (CPSR * (1 + SCR)): 150 MHz / 4 = 37.5 MHz for the LCD, / 60 = 2.5 MHz
+/// for the touch controller.
 const LCD_CPSR: u32 = 4;
-const LCD_SCR: u32 = 0;
+const TOUCH_CPSR: u32 = 60;
 
 // SSPSR bits
 const TNF: u32 = 1 << 1;
@@ -50,19 +51,24 @@ fn tx(b: u8) {
     s.sspdr().write(|w| unsafe { w.bits(b as u32) });
 }
 
-/// One display transfer: the SPI set for the display and CS low, put back when dropped.
+/// One transfer to the display (or the touch controller): the SPI set for it and its CS low, all
+/// put back when dropped.
 struct Xfer {
     cr0: u32,
     cpsr: u32,
+    cs: u32,
 }
 impl Xfer {
     fn new() -> Self {
+        Self::to(PIN_CS, LCD_CPSR)
+    }
+    fn to(cs: u32, cpsr: u32) -> Self {
         let s = spi();
         wait_idle();
-        let x = Xfer { cr0: s.sspcr0().read().bits(), cpsr: s.sspcpsr().read().bits() };
-        s.sspcpsr().write(|w| unsafe { w.bits(LCD_CPSR) });
-        s.sspcr0().write(|w| unsafe { w.bits(LCD_SCR << 8 | 7) }); // mode 0, 8 bits
-        pin_lo(PIN_CS);
+        let x = Xfer { cr0: s.sspcr0().read().bits(), cpsr: s.sspcpsr().read().bits(), cs };
+        s.sspcpsr().write(|w| unsafe { w.bits(cpsr) });
+        s.sspcr0().write(|w| unsafe { w.bits(7) }); // mode 0, 8 bits, SCR 0
+        pin_lo(cs);
         x
     }
     fn cmd(&self, c: u8, data: &[u8]) {
@@ -80,7 +86,7 @@ impl Drop for Xfer {
     fn drop(&mut self) {
         let s = spi();
         wait_idle();
-        pin_hi(PIN_CS);
+        pin_hi(self.cs);
         while s.sspsr().read().bits() & RNE != 0 {
             let _ = s.sspdr().read().bits();
         }
@@ -90,7 +96,23 @@ impl Drop for Xfer {
     }
 }
 
-fn delay_us(us: u64) {
+/// Exchange `data` with the XPT2046 touch controller (full duplex: each byte sent is replaced by
+/// the byte received).
+pub fn touch_xfer(data: &mut [u8]) {
+    let x = Xfer::to(PIN_TOUCH_CS, TOUCH_CPSR);
+    let s = spi();
+    while s.sspsr().read().bits() & RNE != 0 {
+        let _ = s.sspdr().read().bits();
+    }
+    for b in data.iter_mut() {
+        tx(*b);
+        while s.sspsr().read().bits() & RNE == 0 {}
+        *b = s.sspdr().read().bits() as u8;
+    }
+    drop(x);
+}
+
+pub fn delay_us(us: u64) {
     let t = unsafe { &*hal::pac::TIMER0::ptr() };
     let t0 = t.timerawl().read().bits();
     while (t.timerawl().read().bits().wrapping_sub(t0) as u64) < us {}

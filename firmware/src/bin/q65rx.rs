@@ -30,11 +30,13 @@
 //!   g             go: decode every period, now and after every power-up (once the clock is set)
 //!   h             halt, and no auto start
 //!   s / tU T / t  clock: read the timer, sync (UTC U us was timer T us), show the time
+//!   z             set the clock to 00:00:00 by hand (today's date if it had one; also a settings button)
 //!   i             status: settings, clock, SD card, capture and memory figures
 //!   d             send the last capture: `DATA <bytes> <unix s>`, the bytes, `END`
 //!   l             level meter once a second (Enter stops it)
-//!   aN            ADC input N: 0 = GPIO26 (pin 31, the default), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34)
+//!   aN            ADC input N: 0 = GPIO26 (pin 31), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34, the default)
 //!   r             turn the LCD picture upside down
+//!   cal R S X0 X1 Y0 Y1   touch calibration (sent by the screen's calibration page)
 //!   (s, t, i, d and the settings commands work while running; l stops with the next line)
 //!   Enter         the menu
 //! Each period gives one line: `RX hh:mm:ss <mode> <message> <freq> <dt> <snr> <decode time>`, or
@@ -48,6 +50,8 @@ extern crate alloc;
 
 #[path = "../lcd.rs"]
 mod lcd;
+#[path = "../touch.rs"]
+mod touch;
 
 use alloc::format;
 use alloc::string::String;
@@ -75,6 +79,7 @@ use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use embedded_graphics::prelude::*;
 use embedded_graphics::text::{Baseline, Text};
 use lcd::Lcd;
+use touch::{Cal, Touch, CAL_POINTS};
 use rp235x_hal as hal;
 use usb_device::{class_prelude::*, prelude::*};
 use usbd_serial::SerialPort;
@@ -1063,6 +1068,7 @@ const SET_VERSION: u32 = 1;
 const SET_BYTES: usize = 256; // one flash page
 const PPM_MAGIC: u32 = 0x4d50_5051; // "QPPM"
 const LCD_MAGIC: u32 = 0x4443_4c51; // "QLCD"
+const TCH_MAGIC: u32 = 0x4843_5451; // "QTCH"
 /// Save a newly measured clock rate when it differs from the kept one by more than this, ppm.
 const PPM_SAVE_STEP: f32 = 1.0;
 const MSG_MAX: usize = 39;
@@ -1104,7 +1110,7 @@ fn fnv1a(b: &[u8]) -> u32 {
 
 impl Settings {
     fn defaults() -> Self {
-        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 0, auto: false, ppm: None, rot: 1 }
+        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 2, auto: false, ppm: None, rot: 1, cal: None }
     }
     fn to_bytes(&self) -> [u8; SET_BYTES] {
         let mut b = [0xFFu8; SET_BYTES];
@@ -1141,6 +1147,15 @@ impl Settings {
         b[o + 4..o + 8].copy_from_slice(&(self.rot as u32).to_le_bytes());
         let crc = fnv1a(&b[o..o + 8]);
         b[o + 8..o + 12].copy_from_slice(&crc.to_le_bytes());
+        if let Some(c) = self.cal {
+            let o = end + 28;
+            let v = [TCH_MAGIC, c.rot as u32 | (c.swap as u32) << 8, c.x_lo as u32, c.x_hi as u32, c.y_lo as u32, c.y_hi as u32];
+            for (i, x) in v.iter().enumerate() {
+                b[o + i * 4..o + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+            }
+            let crc = fnv1a(&b[o..o + 24]);
+            b[o + 24..o + 28].copy_from_slice(&crc.to_le_bytes());
+        }
         b
     }
     /// The settings in flash, if there are valid ones.
@@ -1173,7 +1188,17 @@ impl Settings {
             .filter(|p| p.abs() <= 500.0);
         let o = end + 16;
         let rot = if get(o) == LCD_MAGIC && get(o + 8) == fnv1a(&b[o..o + 8]) && get(o + 4) == 3 { 3 } else { 1 };
+        let o = end + 28;
+        let cal = (get(o) == TCH_MAGIC && get(o + 24) == fnv1a(&b[o..o + 24])).then(|| Cal {
+            rot: if get(o + 4) & 0xff == 3 { 3 } else { 1 },
+            swap: get(o + 4) >> 8 & 1 == 1,
+            x_lo: get(o + 8) as i32,
+            x_hi: get(o + 12) as i32,
+            y_lo: get(o + 16) as i32,
+            y_hi: get(o + 20) as i32,
+        });
         Some(Settings {
+            cal,
             rot,
             ppm,
             period,
@@ -1247,25 +1272,88 @@ impl Platform for Board {
     fn idle(&mut self) {
         self.poll();
         pump();
-        self.screen.tick();
+        self.screen.service();
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// the LCD: 480 x 320 landscape, 48 x 16 characters of 10 x 20
+// the LCD: 480 x 320 landscape, 48 x 16 characters of 10 x 20, with the XPT2046 touch screen
 
 const COLS: usize = 48;
+/// Columns of the top two rows (the Menu button is to their right).
+const TOP_COLS: usize = 37;
 const ROW_H: i32 = 20;
 /// The decode list: rows from this y down to the bottom.
 const LIST_Y: i32 = 80;
 const LIST_ROWS: usize = 12;
 const GREY: Rgb565 = Rgb565::new(14, 28, 14);
-const DARK: Rgb565 = Rgb565::new(5, 10, 5);
+/// Menu button and settings pages: dark blue lettering on cyan; buttons dark blue, green when
+/// selected, with white lettering.  The main page keeps white and colours on black.
+const BG: Rgb565 = Rgb565::CYAN;
+const FG: Rgb565 = Rgb565::new(0, 0, 16);
+const BTN: Rgb565 = FG;
+const BTN_ON: Rgb565 = Rgb565::new(0, 40, 0);
 const BAR_Y: u16 = 47;
 const BAR_H: u16 = 6;
+/// Touch polling interval.
+const TOUCH_POLL_US: u64 = 30_000;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Main,
+    Settings,
+    /// Calibration: waiting for the tap on target n.
+    Cal(usize),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Menu,
+    Back,
+    Start,
+    Stop,
+    Period(u32),
+    Sub(u8),
+    Flip,
+    Calibrate,
+    Zero,
+}
+
+/// x, y, w, h, label, action
+type Btn = (i32, i32, i32, i32, &'static str, Act);
+
+const MAIN_BTNS: [Btn; 1] = [(376, 0, 104, 44, "Menu", Act::Menu)];
+const SET_BTNS: [Btn; 14] = [
+    (376, 0, 104, 44, "Back", Act::Back),
+    (10, 56, 150, 48, "Start", Act::Start),
+    (170, 56, 150, 48, "Stop", Act::Stop),
+    (330, 56, 140, 48, "Manual Sync", Act::Zero),
+    (130, 116, 90, 48, "15 s", Act::Period(15)),
+    (230, 116, 90, 48, "30 s", Act::Period(30)),
+    (330, 116, 90, 48, "60 s", Act::Period(60)),
+    (130, 176, 60, 48, "A", Act::Sub(0)),
+    (200, 176, 60, 48, "B", Act::Sub(1)),
+    (270, 176, 60, 48, "C", Act::Sub(2)),
+    (340, 176, 60, 48, "D", Act::Sub(3)),
+    (410, 176, 60, 48, "E", Act::Sub(4)),
+    (10, 252, 220, 56, "Flip display", Act::Flip),
+    (250, 252, 220, 56, "Calibrate touch", Act::Calibrate),
+];
 
 struct Screen {
     lcd: Lcd,
+    touch: Touch,
+    /// Touch calibration (None until done once).
+    cal: Option<Cal>,
+    rot: u8,
+    page: Page,
+    /// Redraw the page at the next service.
+    dirty: bool,
+    /// Raw readings at the calibration targets so far.
+    cal_raw: [(i32, i32); 3],
+    last_poll: u64,
+    /// Commands from the buttons, for the main code to run as if typed.
+    cmds: Vec<String>,
     /// Newest first.
     list: Vec<(String, Rgb565)>,
     /// What rows 0 and 1 show now (redrawn only when it changes).
@@ -1284,8 +1372,16 @@ struct Screen {
 
 impl Screen {
     fn new(lcd: Lcd) -> Self {
-        let mut s = Screen {
+        Screen {
             lcd,
+            touch: Touch::new(),
+            cal: None,
+            rot: 1,
+            page: Page::Main,
+            dirty: true,
+            cal_raw: [(0, 0); 3],
+            last_poll: 0,
+            cmds: Vec::new(),
             list: Vec::new(),
             shown: [(String::new(), Rgb565::BLACK), (String::new(), Rgb565::BLACK)],
             last_s: u64::MAX,
@@ -1295,9 +1391,7 @@ impl Screen {
             draw_max_us: 0,
             dec_draw_us: 0,
             last_dec_draw_us: 0,
-        };
-        s.last_s = u64::MAX;
-        s
+        }
     }
 
     fn set_decoding(&mut self, on: bool) {
@@ -1308,29 +1402,84 @@ impl Screen {
         }
         self.decoding = on;
         self.last_s = u64::MAX;
-        self.tick();
+        self.service();
+    }
+
+    /// `s` at (x, y), padded to `cols` characters.
+    fn text_at(&mut self, x: i32, y: i32, s: &str, fg: Rgb565, bg: Rgb565, cols: usize) {
+        let style = MonoTextStyleBuilder::new().font(&FONT_10X20).text_color(fg).background_color(bg).build();
+        let mut t = String::from(s);
+        t.truncate(cols);
+        while t.len() < cols {
+            t.push(' ');
+        }
+        let _ = Text::with_baseline(&t, Point::new(x, y), style, Baseline::Top).draw(&mut self.lcd);
     }
 
     fn text(&mut self, row_y: i32, s: &str, c: Rgb565) {
-        let style = MonoTextStyleBuilder::new().font(&FONT_10X20).text_color(c).background_color(Rgb565::BLACK).build();
-        let mut t = String::from(s);
-        t.truncate(COLS);
-        while t.len() < COLS {
-            t.push(' ');
-        }
-        let _ = Text::with_baseline(&t, Point::new(0, row_y), style, Baseline::Top).draw(&mut self.lcd);
+        self.text_at(0, row_y, s, c, Rgb565::BLACK, COLS);
     }
 
-    /// Everything, after a clear (start, rotation).
+    fn button(&mut self, b: &Btn, on: bool) {
+        let (x, y, w, h, label, _) = *b;
+        if w == 0 {
+            return;
+        }
+        let bg = if on { BTN_ON } else { BTN };
+        self.lcd.fill_rect(x as u16 + 2, y as u16 + 2, w as u16 - 4, h as u16 - 4, bg);
+        let n = label.len();
+        self.text_at(x + (w - n as i32 * 10) / 2, y + (h - 20) / 2, label, Rgb565::WHITE, bg, n);
+    }
+
+    fn period(&self) -> u32 {
+        self.mode.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(30)
+    }
+    fn submode(&self) -> u8 {
+        self.mode.bytes().last().map_or(1, |c| c.saturating_sub(b'A'))
+    }
+
+    /// The whole page, after a clear.
     fn redraw(&mut self) {
+        self.dirty = false;
         let (w, h) = (self.lcd.width(), self.lcd.height());
-        self.lcd.fill_rect(0, 0, w, h, Rgb565::BLACK);
+        self.lcd.fill_rect(0, 0, w, h, if self.page == Page::Main { Rgb565::BLACK } else { BG });
         self.shown = [(String::new(), Rgb565::BLACK), (String::new(), Rgb565::BLACK)];
-        let head = format!("{:<9}{:<23}{:>4} {:>5} {:>3}", "UTC", "Message", "Hz", "DT", "dB");
-        self.text(LIST_Y - ROW_H - 2, &head, GREY);
-        self.draw_list();
-        self.last_s = u64::MAX;
-        self.tick();
+        match self.page {
+            Page::Main => {
+                let head = format!("{:<9}{:<23}{:>4} {:>5} {:>3}", "UTC", "Message", "Hz", "DT", "dB");
+                self.text(LIST_Y - ROW_H - 2, &head, Rgb565::WHITE);
+                self.draw_list();
+                self.button(&MAIN_BTNS[0], false);
+                self.last_s = u64::MAX;
+                self.tick();
+            }
+            Page::Settings => {
+                self.text_at(10, 12, "Settings", FG, BG, 8);
+                if self.decoding {
+                    self.text_at(110, 12, "(after this decode)", FG, BG, 19);
+                }
+                self.text_at(10, 130, "Period", FG, BG, 6);
+                self.text_at(10, 190, "Submode", FG, BG, 7);
+                let (p, sub, run) = (self.period(), self.submode(), self.running);
+                for b in SET_BTNS.iter() {
+                    let on = match b.5 {
+                        Act::Start => run,
+                        Act::Stop => !run,
+                        Act::Period(x) => x == p,
+                        Act::Sub(x) => x == sub,
+                        _ => false,
+                    };
+                    self.button(b, on);
+                }
+            }
+            Page::Cal(n) => {
+                let (tx, ty) = CAL_POINTS[n];
+                self.lcd.fill_rect((tx - 12) as u16, ty as u16 - 1, 25, 3, FG);
+                self.lcd.fill_rect(tx as u16 - 1, (ty - 12) as u16, 3, 25, FG);
+                self.text_at(90, 130, "Touch the centre of the cross", FG, BG, 29);
+                self.text_at(90, 160, format!("({} of 3; a stylus helps)", n + 1).as_str(), FG, BG, 26);
+            }
+        }
     }
 
     fn draw_list(&mut self) {
@@ -1343,20 +1492,91 @@ impl Screen {
     fn add(&mut self, line: String, c: Rgb565) {
         self.list.insert(0, (line, c));
         self.list.truncate(LIST_ROWS);
-        self.draw_list();
+        if self.page == Page::Main {
+            self.draw_list();
+        }
     }
 
     fn set_row(&mut self, i: usize, t: String, c: Rgb565) {
         if self.shown[i].0 != t || self.shown[i].1 != c {
-            self.text(i as i32 * (ROW_H + 2), &t, c);
+            self.text_at(0, i as i32 * (ROW_H + 2), &t, c, Rgb565::BLACK, TOP_COLS);
             self.shown[i] = (t, c);
         }
     }
 
-    /// Once a second: the clock, the time source, the period bar.
+    /// Often (main loop, decoder callbacks): the touch screen, a pending redraw, the clock.
+    fn service(&mut self) {
+        let now = timer_us();
+        if now - self.last_poll >= TOUCH_POLL_US {
+            self.last_poll = now;
+            let thr = if matches!(self.page, Page::Cal(_)) { touch::Z_CALIBRATE } else { touch::Z_THRESHOLD };
+            if let Some(raw) = self.touch.tap(now, thr) {
+                self.on_tap(raw);
+            }
+        }
+        if self.dirty {
+            self.redraw();
+        }
+        self.tick();
+    }
+
+    fn on_tap(&mut self, raw: (i32, i32)) {
+        if let Page::Cal(n) = self.page {
+            self.cal_raw[n] = raw;
+            if n < 2 {
+                self.page = Page::Cal(n + 1);
+            } else if let Some(c) = Cal::from_taps(&self.cal_raw, self.rot) {
+                self.cal = Some(c);
+                self.cmds.push(format!("cal {} {} {} {} {} {}", c.rot, c.swap as u8, c.x_lo, c.x_hi, c.y_lo, c.y_hi));
+                self.page = Page::Settings;
+            } else {
+                self.page = Page::Cal(0); // made no sense: again
+            }
+            self.dirty = true;
+            return;
+        }
+        let Some(cal) = self.cal else {
+            // not calibrated yet: any touch starts the calibration
+            self.page = Page::Cal(0);
+            self.dirty = true;
+            return;
+        };
+        let (x, y) = cal.map(raw, self.rot, self.lcd.width() as i32, self.lcd.height() as i32);
+        let btns: &[Btn] = if self.page == Page::Main { &MAIN_BTNS } else { &SET_BTNS };
+        let Some(act) = btns.iter().find(|b| x >= b.0 && x < b.0 + b.2 && y >= b.1 && y < b.1 + b.3).map(|b| b.5) else {
+            return;
+        };
+        match act {
+            Act::Menu => self.page = Page::Settings,
+            Act::Back => self.page = Page::Main,
+            Act::Start => {
+                self.cmds.push(String::from("g"));
+                self.running = true;
+            }
+            Act::Stop => {
+                self.cmds.push(String::from("h"));
+                self.running = false;
+            }
+            Act::Period(p) => {
+                self.mode = format!("{}{}", p, (b'A' + self.submode()) as char);
+                self.cmds.push(format!("m{}", self.mode));
+            }
+            Act::Sub(s) => {
+                self.mode = format!("{}{}", self.period(), (b'A' + s) as char);
+                self.cmds.push(format!("m{}", self.mode));
+            }
+            Act::Flip => self.cmds.push(String::from("r")),
+            Act::Calibrate => self.page = Page::Cal(0),
+            // the time of the tap, as a decode may hold up the command for a while
+            Act::Zero => self.cmds.push(format!("z {}", timer_us())),
+        }
+        self.dirty = true;
+    }
+
+    /// Once a second on the main page: the clock, the time source, the period bar.
     fn tick(&mut self) {
         let now = timer_us();
-        if now / 1_000_000 == self.last_s {
+        if now / 1_000_000 == self.last_s || self.page != Page::Main {
             return;
         }
         self.last_s = now / 1_000_000;
@@ -1385,18 +1605,20 @@ impl Screen {
         } else {
             "stopped"
         };
-        let _ = write!(r0, " UTC   Q65-{}   {}", self.mode, state);
+        let _ = write!(r0, " UTC  Q65-{}  {}", self.mode, state);
         self.set_row(0, r0, Rgb565::WHITE);
 
         let (r1, c1) = if sd().is_none() {
             (String::from("SD card not ready"), Rgb565::RED)
+        } else if utc.is_none() {
+            (String::from("NO TIME: waiting for GPS or PC"), Rgb565::RED)
         } else if gps_time {
-            (format!("GPS time (PPS)   rate {:+.2} ppm", ppm), Rgb565::GREEN)
-        } else if utc.is_some() {
+            (format!("GPS time (PPS)  {:+.2} ppm", ppm), Rgb565::GREEN)
+        } else if self.cal.is_none() {
+            (String::from("Touch the screen to calibrate it"), GREY)
+        } else {
             // time from the PC: nothing to say
             (String::new(), Rgb565::BLACK)
-        } else {
-            (String::from("NO TIME: waiting for GPS or PC sync"), Rgb565::RED)
         };
         self.set_row(1, r1, c1);
 
@@ -1404,13 +1626,13 @@ impl Screen {
         let w = self.lcd.width();
         let done = match (utc, self.running) {
             (Some(u), true) => {
-                let p = self.mode.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<i64>().unwrap_or(30) * 1_000_000;
+                let p = self.period() as i64 * 1_000_000;
                 (u.rem_euclid(p) * w as i64 / p) as u16
             }
             _ => 0,
         };
         self.lcd.fill_rect(0, BAR_Y, done, BAR_H, Rgb565::new(0, 32, 31));
-        self.lcd.fill_rect(done, BAR_Y, w - done, BAR_H, DARK);
+        self.lcd.fill_rect(done, BAR_Y, w - done, BAR_H, Rgb565::new(12, 25, 12));
     }
 }
 
@@ -1529,6 +1751,8 @@ struct Settings {
     ppm: Option<f32>,
     /// LCD rotation, 1 or 3 (landscape either way up).
     rot: u8,
+    /// Touch screen calibration.
+    cal: Option<Cal>,
 }
 
 impl Settings {
@@ -1561,7 +1785,7 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
     b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
     b.print("  i  status    d  send the last capture    l  level meter    a0/a1/a2  input GPIO26/27/28");
-    b.print("  r     turn the display picture upside down");
+    b.print("  r     turn the display picture upside down    (the touch screen's Menu button does most of this too)");
     if let Some(f) = last_fault() {
         b.print(&f);
     }
@@ -1871,6 +2095,8 @@ fn main() -> ! {
         with_rx(|r| r.clock.set_rate(p as f64));
     }
     b.screen.mode = st.mode();
+    b.screen.rot = st.rot;
+    b.screen.cal = st.cal;
     b.screen.redraw();
     let mut running = false;
     let mut said_waiting = false;
@@ -1976,8 +2202,11 @@ fn main() -> ! {
         if b.screen.running != running {
             b.screen.running = running;
             b.screen.last_s = u64::MAX;
+            if b.screen.page == Page::Settings {
+                b.screen.dirty = true;
+            }
         }
-        b.screen.tick();
+        b.screen.service();
 
         // heartbeat: one flash every 2 s, two while running
         let ph = now % 2_000_000;
@@ -1991,6 +2220,8 @@ fn main() -> ! {
         was_open = open;
         let mut buf = [0u8; 64];
         let n = b.serial.read(&mut buf).unwrap_or(0);
+        // the touch screen's buttons give the same commands as the serial port
+        let mut cmds: Vec<(String, u64)> = b.screen.cmds.drain(..).map(|c| (c, timer_us())).collect();
         for &c in &buf[..n] {
             if c != b'\r' && c != b'\n' {
                 if line.len() < 64 {
@@ -1998,8 +2229,9 @@ fn main() -> ! {
                 }
                 continue;
             }
-            let t_rx = timer_us();
-            let cmd = core::mem::take(&mut line);
+            cmds.push((core::mem::take(&mut line), timer_us()));
+        }
+        for (cmd, t_rx) in cmds {
             let cmd = cmd.trim();
             // commands that also work while running
             if cmd == "s" {
@@ -2042,6 +2274,23 @@ fn main() -> ! {
                     }
                     _ => b.print(&format!("?? {}  (t, or t<utc_us> <timer_us>)", cmd)),
                 }
+                continue;
+            }
+            if let Some(a) = cmd.strip_prefix('z') {
+                let t = a.trim().parse::<u64>().ok().filter(|&t| t <= t_rx).unwrap_or(t_rx);
+                let u = with_rx(|r| {
+                    let day = r.clock.utc_us(t).map_or(0, |u| u.div_euclid(86_400_000_000) * 86_400_000_000);
+                    r.clock.set(day, t);
+                    if matches!(r.state, RecState::Armed { .. }) {
+                        r.state = RecState::Idle;
+                    }
+                    r.clock.utc_us(t_rx)
+                });
+                let mut s = String::new();
+                if let Some(u) = u {
+                    let _ = hms(u, &mut s);
+                }
+                b.print(&format!("TIME set by hand to 00:00:00 (now {} UTC)", s));
                 continue;
             }
             if cmd == "i" {
@@ -2163,8 +2412,21 @@ fn main() -> ! {
                         None => b.print(&format!("?? cannot encode {}", msg)),
                     }
                 }
+            } else if let Some(a) = cmd.strip_prefix("cal ") {
+                // touch calibration (sent by the calibration page): rot swap x_lo x_hi y_lo y_hi
+                let v: Vec<i32> = a.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if v.len() == 6 && (v[0] == 1 || v[0] == 3) && v[3] != v[2] && v[5] != v[4] {
+                    let c = Cal { rot: v[0] as u8, swap: v[1] == 1, x_lo: v[2], x_hi: v[3], y_lo: v[4], y_hi: v[5] };
+                    st.cal = Some(c);
+                    b.screen.cal = Some(c);
+                    changed = true;
+                    b.print(&format!("-- touch calibrated: {:?}", c));
+                } else {
+                    b.print("?? cal <rot> <swap> <x_lo> <x_hi> <y_lo> <y_hi>");
+                }
             } else if cmd == "r" {
                 st.rot = if st.rot == 3 { 1 } else { 3 };
+                b.screen.rot = st.rot;
                 b.screen.lcd.set_rotation(st.rot);
                 b.screen.redraw();
                 changed = true;
@@ -2188,6 +2450,9 @@ fn main() -> ! {
             if changed {
                 b.screen.mode = st.mode();
                 b.screen.last_s = u64::MAX;
+                if b.screen.page == Page::Settings {
+                    b.screen.dirty = true;
+                }
             }
             if changed && st.save() {
                 b.print("-- settings saved in flash");
