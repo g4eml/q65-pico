@@ -43,6 +43,7 @@ fn main() {
         Some("decode") => decode_files(&args[2..]),
         Some("rx") => rx_files(&args[2..]),
         Some("gps") => gps_test(),
+        Some("cw") => cw_files(&args[2..]),
         _ => bench(args.iter().any(|a| a == "-v")),
     }
 }
@@ -151,6 +152,56 @@ fn rx_files(args: &[String]) {
             }
             None => println!("{name}: no decode  heap {} B, store {} B{}", PEAK.load(Ordering::Relaxed) - base, store_bytes,
                 if store_dropped > 0 { " DROPPED" } else { "" }),
+        }
+    }
+    println!("== {} of {} decoded", decoded, files.len());
+}
+
+/// The CW ID decoder on WAV files or raw 8 kHz s16 `.pcm` dumps; `--noise DB` adds white noise
+/// this many dB below the capture's rms (repeatable: a fixed seed), to try weaker signals.
+fn cw_files(args: &[String]) {
+    let mut noise_db: Option<f32> = None;
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--noise" => { i += 1; noise_db = Some(args[i].parse().expect("--noise <dB>")); }
+            f => files.push(f.to_string()),
+        }
+        i += 1;
+    }
+    let mut decoded = 0;
+    for f in &files {
+        let mut pcm = if f.ends_with(".pcm") { std::fs::read(f).unwrap_or_else(|e| panic!("{f}: {e}")) } else { read_wav_8k(f) };
+        if let Some(db) = noise_db {
+            let n = pcm.len() / 2;
+            let get = |b: &[u8], k: usize| i16::from_le_bytes([b[2 * k], b[2 * k + 1]]) as f32;
+            let rms = ((0..n).map(|k| get(&pcm, k).powi(2)).sum::<f32>() / n as f32).sqrt();
+            let sd = rms * 10f32.powf(-db / 20.0);
+            let mut seed = 0x1234_5678u32;
+            let mut unif = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; (seed as f32 + 0.5) / 4_294_967_296.0 };
+            for k in 0..n {
+                // Box-Muller
+                let g = (-2.0 * unif().ln()).sqrt() * (2.0 * std::f32::consts::PI * unif()).cos();
+                let v = (get(&pcm, k) + g * sd).round().clamp(-32768.0, 32767.0) as i16;
+                pcm[2 * k..2 * k + 2].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let pcm: &'static [u8] = Box::leak(pcm.into_boxed_slice());
+        let src = q65bench::PcmI16::new(pcm);
+        let t = Instant::now();
+        let r = q65bench::cw::read(&src);
+        let ms = t.elapsed().as_secs_f32() * 1000.0;
+        let name = f.rsplit('/').next().unwrap_or(f);
+        match r {
+            Some(r) => {
+                let ok = q65bench::cw::accept(&r);
+                decoded += ok as usize;
+                println!("{name}: {} {}  mark {:.1} Hz{}  {:.1} wpm  snr {:.1} dB  ({} chars, {} unknown, fit {:.2}, presence {:.2})  [{:.0} ms]", if ok { "OK  " } else { "REJECTED" }, r.text, r.mark_hz,
+                    r.space_hz.map_or(String::from("  on-off"), |s| format!("  space {:.1} Hz (shift {:+.0})", s, s - r.mark_hz)),
+                    r.wpm, r.snr_db, r.chars, r.unknown, r.fit, r.presence, ms);
+            }
+            None => println!("{name}: no CW  [{:.0} ms]", ms),
         }
     }
     println!("== {} of {} decoded", decoded, files.len());

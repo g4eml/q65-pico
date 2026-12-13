@@ -839,6 +839,7 @@ dependencies = [
 name = "q65bench"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "q65beacon",
 ]
 

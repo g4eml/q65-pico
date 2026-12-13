@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod clock;
+pub mod cw;
 pub mod dsp;
 pub mod gps;
 

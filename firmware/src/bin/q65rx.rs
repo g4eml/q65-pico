@@ -36,6 +36,8 @@
 //!   l             level meter once a second (Enter stops it)
 //!   aN            ADC input N: 0 = GPIO26 (pin 31), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34, the default)
 //!   r             turn the LCD picture upside down
+//!   w1 / w0 / w   CW ID in alternate periods on / off / toggle (the period after a Q65 decode is
+//!                 read as Morse instead of Q65; `q65bench::cw`)
 //!   cal R S X0 X1 Y0 Y1   touch calibration (sent by the screen's calibration page)
 //!   (s, t, i, d and the settings commands work while running; l stops with the next line)
 //!   Enter         the menu
@@ -1069,6 +1071,7 @@ const SET_BYTES: usize = 256; // one flash page
 const PPM_MAGIC: u32 = 0x4d50_5051; // "QPPM"
 const LCD_MAGIC: u32 = 0x4443_4c51; // "QLCD"
 const TCH_MAGIC: u32 = 0x4843_5451; // "QTCH"
+const CW_MAGIC: u32 = 0x4957_4351; // "QCWI"
 /// Save a newly measured clock rate when it differs from the kept one by more than this, ppm.
 const PPM_SAVE_STEP: f32 = 1.0;
 const MSG_MAX: usize = 39;
@@ -1110,7 +1113,7 @@ fn fnv1a(b: &[u8]) -> u32 {
 
 impl Settings {
     fn defaults() -> Self {
-        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 2, auto: false, ppm: None, rot: 1, cal: None }
+        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 2, auto: false, ppm: None, rot: 1, cal: None, cw: false }
     }
     fn to_bytes(&self) -> [u8; SET_BYTES] {
         let mut b = [0xFFu8; SET_BYTES];
@@ -1156,6 +1159,11 @@ impl Settings {
             let crc = fnv1a(&b[o..o + 24]);
             b[o + 24..o + 28].copy_from_slice(&crc.to_le_bytes());
         }
+        let o = end + 60;
+        b[o..o + 4].copy_from_slice(&CW_MAGIC.to_le_bytes());
+        b[o + 4..o + 8].copy_from_slice(&(self.cw as u32).to_le_bytes());
+        let crc = fnv1a(&b[o..o + 8]);
+        b[o + 8..o + 12].copy_from_slice(&crc.to_le_bytes());
         b
     }
     /// The settings in flash, if there are valid ones.
@@ -1197,7 +1205,10 @@ impl Settings {
             y_lo: get(o + 16) as i32,
             y_hi: get(o + 20) as i32,
         });
+        let o = end + 60;
+        let cw = get(o) == CW_MAGIC && get(o + 8) == fnv1a(&b[o..o + 8]) && get(o + 4) == 1;
         Some(Settings {
+            cw,
             cal,
             rot,
             ppm,
@@ -1317,13 +1328,14 @@ enum Act {
     Flip,
     Calibrate,
     Zero,
+    Cw,
 }
 
 /// x, y, w, h, label, action
 type Btn = (i32, i32, i32, i32, &'static str, Act);
 
 const MAIN_BTNS: [Btn; 1] = [(376, 0, 104, 44, "Menu", Act::Menu)];
-const SET_BTNS: [Btn; 14] = [
+const SET_BTNS: [Btn; 15] = [
     (376, 0, 104, 44, "Back", Act::Back),
     (10, 56, 150, 48, "Start", Act::Start),
     (170, 56, 150, 48, "Stop", Act::Stop),
@@ -1336,8 +1348,9 @@ const SET_BTNS: [Btn; 14] = [
     (270, 176, 60, 48, "C", Act::Sub(2)),
     (340, 176, 60, 48, "D", Act::Sub(3)),
     (410, 176, 60, 48, "E", Act::Sub(4)),
-    (10, 252, 220, 56, "Flip display", Act::Flip),
-    (250, 252, 220, 56, "Calibrate touch", Act::Calibrate),
+    (10, 252, 110, 56, "CW ID", Act::Cw),
+    (130, 252, 160, 56, "Flip display", Act::Flip),
+    (300, 252, 170, 56, "Calibrate touch", Act::Calibrate),
 ];
 
 struct Screen {
@@ -1364,6 +1377,7 @@ struct Screen {
     mode: String,
     running: bool,
     decoding: bool,
+    cw: bool,
     /// Drawing time: longest update, and the total during the current / last decode.
     draw_max_us: u32,
     dec_draw_us: u32,
@@ -1388,6 +1402,7 @@ impl Screen {
             mode: String::new(),
             running: false,
             decoding: false,
+            cw: false,
             draw_max_us: 0,
             dec_draw_us: 0,
             last_dec_draw_us: 0,
@@ -1467,6 +1482,7 @@ impl Screen {
                         Act::Stop => !run,
                         Act::Period(x) => x == p,
                         Act::Sub(x) => x == sub,
+                        Act::Cw => self.cw,
                         _ => false,
                     };
                     self.button(b, on);
@@ -1569,6 +1585,10 @@ impl Screen {
             Act::Calibrate => self.page = Page::Cal(0),
             // the time of the tap, as a decode may hold up the command for a while
             Act::Zero => self.cmds.push(format!("z {}", timer_us())),
+            Act::Cw => {
+                self.cw = !self.cw;
+                self.cmds.push(String::from(if self.cw { "w1" } else { "w0" }));
+            }
         }
         self.dirty = true;
     }
@@ -1753,6 +1773,8 @@ struct Settings {
     rot: u8,
     /// Touch screen calibration.
     cal: Option<Cal>,
+    /// CW ID in alternate periods: the period after a Q65 decode is read as Morse.
+    cw: bool,
 }
 
 impl Settings {
@@ -1773,6 +1795,7 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
         if st.auto { "on" } else { "off" },
         if st.expect.is_empty() { String::from("-") } else { st.expect.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(" / ") }
     ));
+    b.print(&format!("  CW ID in alternate periods: {}", if st.cw { "on" } else { "off" }));
     b.print(&format!(
         "  clock rate kept in flash: {}",
         st.ppm.map_or(String::from("none yet (measured from two syncs a minute or more apart)"), |p| format!("{:+.2} ppm", p))
@@ -1785,6 +1808,7 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
     b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
     b.print("  i  status    d  send the last capture    l  level meter    a0/a1/a2  input GPIO26/27/28");
+    b.print("  w1/w0 CW ID in alternate periods on/off    z  set the clock to 00:00:00 by hand");
     b.print("  r     turn the display picture upside down    (the touch screen's Menu button does most of this too)");
     if let Some(f) = last_fault() {
         b.print(&f);
@@ -1929,6 +1953,41 @@ fn print_rx(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::RxResult, drop
             if r.template { Rgb565::YELLOW } else { Rgb565::GREEN },
         );
         b.screen.add(line, c);
+    }
+}
+
+/// The line for a CW ID period.
+fn print_cw(b: &mut Board, d: &Done, r: Option<&q65bench::cw::CwResult>, ms: u32) {
+    let mut s = String::from("RX ");
+    let _ = hms(d.utc_s * 1_000_000, &mut s);
+    s.truncate(s.len() - 4);
+    s.push_str(" CW  ");
+    match r {
+        Some(x) => {
+            let _ = write!(s, "{}  {:.0} Hz", x.text, x.mark_hz);
+            match x.space_hz {
+                Some(f) => {
+                    let _ = write!(s, "  shift {:+.0} Hz", f - x.mark_hz);
+                }
+                None => s.push_str("  on-off"),
+            }
+            let _ = write!(s, "  {:.0} wpm  snr {:.1} dB", x.wpm, x.snr_db);
+        }
+        None => s.push_str("no decode"),
+    }
+    let _ = write!(s, "  [{:.1} s]", ms as f32 / 1000.0);
+    if d.lost > 0 || d.late > 0 {
+        let _ = write!(s, "  AUDIO GAPS: lost {} ms, late {}", d.lost / 16, d.late);
+    }
+    if d.clipped > 0 {
+        let _ = write!(s, "  clipped {}", d.clipped);
+    }
+    b.print(&s);
+    if let Some(x) = r {
+        let mut tm = String::new();
+        let _ = hms(d.utc_s * 1_000_000, &mut tm);
+        tm.truncate(8);
+        b.screen.add(format!("{} {:<22.22} {:>4.0} {:>5} {:>3.0}", tm, x.text, x.mark_hz, "CW", x.snr_db), Rgb565::CYAN);
     }
 }
 
@@ -2095,6 +2154,7 @@ fn main() -> ! {
         with_rx(|r| r.clock.set_rate(p as f64));
     }
     b.screen.mode = st.mode();
+    b.screen.cw = st.cw;
     b.screen.rot = st.rot;
     b.screen.cal = st.cal;
     b.screen.redraw();
@@ -2102,6 +2162,9 @@ fn main() -> ! {
     let mut said_waiting = false;
     let mut metering = false;
     let mut last: Option<Done> = None;
+    // CW ID periods: those of this parity (period number = unix s / period); set from each Q65
+    // decode to the other parity, so the period after a Q65 one is read as Morse
+    let mut cw_parity: i64 = 1;
     let mut line = String::new();
     let mut was_open = false;
     let mut sd_msg = String::from("starting");
@@ -2154,6 +2217,18 @@ fn main() -> ! {
             wr().busy = Some(d.slot);
             led(true);
             b.screen.set_decoding(true);
+            if st.cw && (d.utc_s / d.period as i64) % 2 == cw_parity {
+                let t0 = timer_us();
+                let src = SdPcm::new(d.slot * SLOT_BYTES, d.bytes as usize / 2);
+                let r = q65bench::cw::decode(&src);
+                let ms = ((timer_us() - t0) / 1000) as u32;
+                wr().busy = None;
+                led(false);
+                b.screen.set_decoding(false);
+                print_cw(&mut b, &d, r.as_ref(), ms);
+                last = Some(d);
+                continue;
+            }
             let cfg = RxConfig {
                 period_s: d.period,
                 submode: st.submode,
@@ -2168,6 +2243,9 @@ fn main() -> ! {
             led(false);
             b.screen.set_decoding(false);
             print_rx(&mut b, &st, &d, &r, store.dropped.get());
+            if r.decoded.is_some() {
+                cw_parity = (d.utc_s / d.period as i64 + 1) % 2;
+            }
             last = Some(d);
             continue;
         }
@@ -2424,6 +2502,17 @@ fn main() -> ! {
                 } else {
                     b.print("?? cal <rot> <swap> <x_lo> <x_hi> <y_lo> <y_hi>");
                 }
+            } else if matches!(cmd, "w" | "w0" | "w1") {
+                st.cw = match cmd {
+                    "w1" => true,
+                    "w0" => false,
+                    _ => !st.cw,
+                };
+                changed = true;
+                b.print(&format!(
+                    "-- CW ID in alternate periods {}",
+                    if st.cw { "on: the period after a Q65 decode is read as Morse" } else { "off" }
+                ));
             } else if cmd == "r" {
                 st.rot = if st.rot == 3 { 1 } else { 3 };
                 b.screen.rot = st.rot;
@@ -2449,6 +2538,7 @@ fn main() -> ! {
             }
             if changed {
                 b.screen.mode = st.mode();
+                b.screen.cw = st.cw;
                 b.screen.last_s = u64::MAX;
                 if b.screen.page == Page::Settings {
                     b.screen.dirty = true;

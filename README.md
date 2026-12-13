@@ -159,7 +159,7 @@ expected messages), starts it with `g`, prints each decode line and appends it t
 resyncs the clock after each decode; it leaves the receiver running when it ends (`-Halt` stops it).
 In a terminal the same commands work by hand (Enter shows the menu; `i` the status; `d` sends the
 last capture as `DATA` / `END` for checking on the PC; `h` halts; `z` sets the clock to 00:00:00
-by hand, keeping the date if it had one). The receiver's input is GPIO28 (ADC2) unless `a0` / `a1`
+by hand, keeping the date if it had one; `w1` / `w0` CW ID on / off). The receiver's input is GPIO28 (ADC2) unless `a0` / `a1`
 says otherwise.
 
 DT is shown as WSJT-X shows it, from the nominal TX start, and the capture starts on the period
@@ -176,6 +176,36 @@ period). After `g` the receiver starts by itself at every power-up, as soon as t
 and it has the time: there is no battery clock, so that is the GPS's first sync (a fix with PPS)
 or the first sync from the PC (`q65time.ps1 -Sync` is enough). `h` stops it and turns the auto start
 off.
+
+### CW ID
+
+Beacons such as GB3MHZ send their callsign and locator in Morse by frequency shift in the periods
+between their Q65 ones. With CW ID on (`w1`, or the Settings page's CW ID button; kept in flash),
+the period after each Q65 decode is read as Morse instead of Q65 (until the first Q65 decode, the
+odd periods: :30 for 30 s periods):
+
+```
+RX 22:53:30 CW  GB3MHZ JO01CG  1063 Hz  shift -400 Hz  20 wpm  snr 18.5 dB  [1.8 s]
+```
+
+Nothing is set per beacon (`bench/src/cw.rs`): the strongest tone in 200-3500 Hz is found from the
+period's average spectrum, and the strongest other tone within 1 kHz of it (if 5 dB clear of the
+noise) as the other half of the shift; either polarity, and on-off keying with no second tone, are
+tried. Every 10 ms each tone's level over 20 ms, scaled to its own key-on level (the simulator's
+key-up tone is 10 dB weaker), decides key down or up, with 0, 30 or 50 ms of smoothing; the dot
+length comes from a two-way split of the mark lengths (5 to 60 wpm), and the Morse table gives the
+text. A reading counts only if the marks and gaps fit 1 / 3 / 7 dots (mean error at most 25%), the
+tones are keyed (FSK: one of them present in 80% of frames; on-off: 6 dB between key down and up),
+at most a quarter of the characters are unknown, there are three different characters and E and T
+(what random keying reads as) are under half of them.
+
+Tests (13 Dec 2026, `hostcheck cw`, with `--noise` adding white noise): two :30 captures of the
+GB3MHZ simulator (1059 Hz, shift −400 Hz, 20 wpm) read right down to SNR −9.5 dB (2500 Hz), and give
+no reading below that; none of 34 other captures (Q65 periods, empty periods, a steady carrier)
+gives a CW reading, with or without added noise (Q65 periods read as on-off keying of the sync tone
+give mostly E and T). On the Pico a CW period takes 1.8 s (the failed Q65 decode it replaces took
+about 14 s). The SNR is the key-down tone's power against the noise in 2500 Hz, not the same
+measure as the Q65 SNR.
 
 ### GPS
 
@@ -209,6 +239,7 @@ card operations. The screen shows:
 - a bar for how far through the period it is;
 - the last 12 decodes, newest at the top: time, message, Hz, DT, SNR (green blind, yellow with `T`
   a match of an expected message). Periods with no decode are not listed;
+- CW IDs (in cyan, `CW` in the DT column);
 - a Menu button at the top right.
 
 `r` turns the picture upside down (kept in flash). The clock and bar are updated once a second,
@@ -218,8 +249,8 @@ Touch (XPT2046, `firmware/src/touch.rs`, the filtering of the board's C++ `Touch
 7 samples, medians, a pressure threshold, 50 ms hold) is read every 30 ms, about 0.2 ms each time,
 at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; the selected buttons
 green): Start / Stop, period 15 / 30 / 60 s, submode A to E, Manual Sync (the clock to 00:00:00 at
-the tap, as `z`), Flip display, Calibrate touch, and Back. The buttons send the serial commands
-(`g`, `h`, `m30B`, `z`, `r`), so the settings are saved the same way; a change during a decode shows
+the tap, as `z`), CW ID (as `w1` / `w0`), Flip display, Calibrate touch, and Back. The buttons send
+the serial commands (`g`, `h`, `m30B`, `z`, `w1`, `r`), so the settings are saved the same way; a change during a decode shows
 at once and applies after the decode. The input is not on the screen (GPIO28 unless changed by
 serial).
 
@@ -261,9 +292,9 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 | Path | What |
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses; [`decoder/README.md`](decoder/README.md) says where they come from |
-| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser |
+| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser, `cw.rs` the CW ID decoder |
 | `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver, `src/touch.rs` the XPT2046 touch driver |
-| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `gps` tests the NMEA parser |
+| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `cw` reads CW IDs (WAV or raw `.pcm`, `--noise` dB); `gps` tests the NMEA parser |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
 | `tools/q65capture.ps1` | Windows script: records Q65 periods from the capture firmware as WAV files |
