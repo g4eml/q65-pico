@@ -311,7 +311,28 @@ most of it the captures.
 ## Build
 
 Needs rustup (the pinned nightly and the `thumbv8m.main-none-eabihf` target are installed from
-`rust-toolchain.toml` on first use) and Python 3. Nothing else: the decoder sources are in `decoder/`.
+`rust-toolchain.toml` on first use) and Python 3. Nothing else: the decoder sources are in `decoder/`,
+and no Arm compiler is needed (Rust's own linker builds the Pico firmware).
+
+Prerequisites:
+
+- **rustup**, from <https://rustup.rs>: on Linux and macOS the one-line `curl ... | sh` installer;
+  on Windows `rustup-init.exe`.
+- **A C linker for the PC.** Cargo builds some small programs for the PC as part of the build (build
+  scripts, and the `hostcheck` tool), even when the target is the Pico; without a linker the build
+  stops with a linker error.
+  - Windows: Visual Studio Build Tools with the "Desktop development with C++" workload
+    (`rustup-init.exe` offers to install it).
+  - Linux: `gcc` (Debian / Ubuntu: `sudo apt install build-essential`).
+  - macOS: the Xcode command-line tools (`xcode-select --install`).
+- **Python 3** for `tools/elf2uf2.py` (standard library only). On Windows it is usually run as
+  `python` or `py` rather than `python3`.
+- **Internet access on the first build**: rustup fetches the pinned toolchain and cargo fetches the
+  crates (their versions are fixed by the `Cargo.lock` files).
+- To use the boards from a PC: the `tools/*.ps1` scripts need Windows PowerShell 5.1 or later (run
+  with `powershell -ExecutionPolicy Bypass -File ...`); the Pico appears as a USB serial COM port.
+  Flashing needs no tools: hold BOOTSEL, plug the Pico in, and copy the `.uf2` file to the `RP2350`
+  drive.
 
 ```sh
 cd firmware && cargo build --release && cd ..
@@ -320,6 +341,18 @@ python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/captu
 python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/q65rx q65rx.uf2
 
 cd hostcheck && cargo run --release        # PC run of the same cases (-v for the stage log)
+```
+
+Updating the decoder (only needed after a decoder change in icap-sdk): `tools/sync-decoder.sh
+<icap-sdk checkout>` copies `q65beacon` and rebuilds the patched `mfsk-core` sources (it needs curl,
+tar, patch, sha256sum and rsync). Review with `git diff` and run `hostcheck`. Then check that the
+firmware contains no NEON instructions: the decoder has NEON code for the radio's Cortex-A9, which
+the Pico's Cortex-M33 cannot run (it faults with UNDEFINSTR), and it must be kept behind
+`target_feature = "neon"`. This needs the Arm GNU toolchain's `objdump`, and the count must be 0:
+
+```sh
+arm-none-eabi-objdump -d firmware/target/thumbv8m.main-none-eabihf/release/q65rx \
+  | grep -cE '\s(vld1|vst1|vmla\.f32\s+q|vadd\.f32\s+q|vmul\.f32\s+q)'
 ```
 
 ## License
