@@ -85,10 +85,12 @@ audio ground on AGND (pin 33).
    powershell -ExecutionPolicy Bypass -File q65capture.ps1 -Port COM25 -Adc 2 -Period 30 -Count 10
    ```
 
-   At each UTC period boundary it asks for `Period − 2` seconds of audio and saves
-   `captures\YYYYMMDD_HHMMSS.wav`, then prints the Pico's `END` line (dropped bytes, late ring reads,
-   largest ring lag, clipped samples, sample rate). The PC clock sets the timing, so keep it
-   synchronised.
+   The script sets the Pico's clock from the PC's (see *Time* below) and puts it in periodic mode
+   (`p30`): at each UTC period boundary the Pico itself starts `Period − 2` seconds of audio, timed to
+   the ADC sample, and the script saves `captures\YYYYMMDD_HHMMSS.wav` (named from the Pico's start
+   time). Each line shows the Pico's `END` report (dropped bytes, late ring reads, largest ring lag,
+   clipped samples, sample rate) and how far its clock had drifted from the PC's; the script then
+   resyncs it in the 2 s gap. `-NoResync` only measures, to see how the Pico keeps time on its own.
 3. Decode the files with the radio app's decoder (`expect=` message optional):
 
    ```
@@ -96,7 +98,8 @@ audio ground on AGND (pin 33).
    ```
 
 `hostcheck dsp` tests the capture signal path on the PC: tone response, the level meter, and stored
-captures turned into 96 kHz 12-bit ADC samples, filtered and decoded.
+captures turned into 96 kHz 12-bit ADC samples, filtered and decoded. `hostcheck clock` tests the
+clock: rate measurement, holdover, period boundaries.
 
 First test (13 Dec 2026, Pico 2 on GPIO28, a simulated GB3MHZ Q65-30B signal through the IC-9700):
 20 periods recorded with nothing dropped, no clipping, no late reads and 96 000 Hz throughout. With
@@ -104,17 +107,38 @@ the simulator's frequency drift fixed, 5 of 5 Q65 periods decoded blind (before,
 and the IC-9700 decoded 2 of 5). Band noise was about −45 dBFS, so about 10 dB more audio would give
 more margin.
 
+### Time
+
+Until a GPS is fitted the PC's clock (keep it synchronised) is the time source. The Pico keeps UTC
+from its microsecond timer (`bench/src/clock.rs`): a sync says "UTC was U when the timer read T", and
+two syncs a minute or more apart also measure the timer's rate error, which is then corrected. Over
+USB the PC sends `s`, the Pico answers `TICK <timer_us> <utc_us>` at once, and the PC takes the timer
+as read at the middle of the fastest of eight round trips, then sends `t<utc_us> <timer_us>`. `t`
+alone shows the Pico's time. A GPS will make the same sync call from its PPS edge and NMEA time.
+
+```
+powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COM25           # offset from the PC
+powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COM25 -Sync     # set it
+powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COM25 -Every 60 # watch the drift
+```
+
+Test (13 Dec 2026): USB round trip 0.6 ms. This Pico's timer runs about 71 ppm fast against the
+PC. Before the rate was known it gained 4 ms in the first minute; after that the clock stayed within
+50 µs of the PC's between 30 s resyncs, and with no resync it drifted only 0.14 ms in 4.5 minutes.
+All 7 transmitted periods recorded under Pico timing decoded (nothing dropped, 96 000 Hz).
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses; [`decoder/README.md`](decoder/README.md) says where they come from |
-| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log |
+| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock |
 | `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture |
 | `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
 | `tools/q65capture.ps1` | Windows script: records Q65 periods from the capture firmware as WAV files |
+| `tools/q65time.ps1` | Windows script: compares the capture firmware's clock with the PC's, and sets it |
 | `tools/q65level.ps1` | Windows script: prints a few seconds of the capture firmware's level meter |
 | `tools/sync-decoder.sh` | refreshes `decoder/` from an icap-sdk checkout |
 | `data/` | the captures: raw s16 mono at 8 kHz |

@@ -5,8 +5,13 @@
 //! Commands (type them and press Enter):
 //!   l     level meter, once a second (Enter again stops it)
 //!   aN    read ADC input N: 0 = GPIO26 (pin 31, the default), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34)
-//!   cN    send N seconds of 8 kHz s16 audio: a line `DATA <bytes>`, the bytes, then a line `END ...`
-//!         (used by tools/q65capture.ps1)
+//!   cN    send N seconds of 8 kHz s16 audio now: a line `DATA <bytes>`, the bytes, then a line `END ...`
+//!   s     "TICK <timer_us> <utc_us>": the board's timer and its UTC (`-` until synced), for a sync
+//!   tU T  sync the clock: UTC was U (us since 1970) when the timer read T (from a TICK)
+//!   t     "TIME ...": the clock's UTC, rate correction and time since the last sync
+//!   pN    capture every N s period (15, 30, 60) on the clock: at each UTC boundary send N-2 s of
+//!         audio headed `DATA <bytes> <unix seconds of the boundary>`.  s and t still work between
+//!         captures (the PC resyncs there); any other line stops it.  (tools/q65capture.ps1 uses s, t, p.)
 //!   Enter the menu
 //! The LED flashes briefly every 2 s while idle and stays on while audio is being sent.  A fault or
 //! panic is saved in the watchdog scratch registers and the board restarts; the menu then reports it.
@@ -23,6 +28,7 @@ use core::ptr::addr_of_mut;
 
 use embedded_alloc::LlffHeap as Heap;
 use hal::Clock;
+use q65bench::clock::{hms, next_boundary, Clock as UtcClock};
 use q65bench::dsp::{to_s16, Decimator, Level, FS_IN, FS_OUT};
 use rp235x_hal as hal;
 use usb_device::{class_prelude::*, prelude::*};
@@ -164,7 +170,14 @@ enum Mode {
     Idle,
     Level,
     Send { left: u32 },
+    /// Waiting for the next period boundary: output starts once input sample `start_at` has passed
+    /// through the filters.
+    Armed { start_at: u64, utc_s: i64 },
 }
+
+/// Delay through the decimating filters, in 96 kHz input samples: (29-1)/2 at 96 kHz plus
+/// (77-1)/2 at 24 kHz.
+const FILTER_DELAY_IN: u64 = 14 + 38 * 4;
 
 /// Output byte FIFO over `OUT`.
 struct OutFifo {
@@ -215,7 +228,9 @@ fn menu(b: &mut Board, adc_mhz: u32, ch: u8) {
         adc_mhz
     ));
     b.print("  l + Enter   level meter once a second (Enter stops it)");
-    b.print("  c30 + Enter send 30 s of audio (q65capture.ps1 does this)");
+    b.print("  c30 + Enter send 30 s of audio now");
+    b.print("  s / t<utc_us> <timer_us> / t   clock: read the timer, sync, show the time");
+    b.print("  p30 + Enter capture every 30 s period on the clock (15 / 30 / 60; q65capture.ps1 does this)");
     b.print("  a0 / a1 / a2 + Enter  input GPIO26 (pin 31) / GPIO27 (pin 32) / GPIO28 (pin 34)");
     if let Some(f) = last_fault() {
         b.print(&f);
@@ -297,13 +312,29 @@ fn main() -> ! {
     let mut in_count = 0u32;
     let mut rate_t0 = b.now();
     let mut rate = 0u32;
+    // UTC clock and the autonomous capture period (0 = off)
+    let mut clock = UtcClock::new();
+    let mut period: u32 = 0;
+    // input samples read from the ring since start (sample n was taken at n / 96 kHz)
+    let mut in_total: u64 = 0;
 
     loop {
         b.poll();
 
         // ---- the signal path: everything the DMA has written since the last pass ----
+        let t_wr = b.now();
         let wr = dma_pos();
         let lag = (wr + RING_LEN - rd) & (RING_LEN - 1);
+        // input sample in_total + lag is about to be written at timer t_wr
+        if period > 0 && matches!(mode, Mode::Idle) {
+            if let Some(now_utc) = clock.utc_us(t_wr) {
+                // arm for the next boundary at least 100 ms away
+                let bnd = next_boundary(now_utc + 100_000, period);
+                let t_bnd = clock.timer_at(bnd).unwrap_or(t_wr);
+                let start_at = in_total + lag as u64 + (t_bnd.saturating_sub(t_wr)) * FS_IN as u64 / 1_000_000;
+                mode = Mode::Armed { start_at, utc_s: bnd / 1_000_000 };
+            }
+        }
         max_lag = max_lag.max(lag);
         if lag > RING_LEN * 3 / 4 {
             late += 1;
@@ -312,6 +343,7 @@ fn main() -> ! {
             let raw = unsafe { core::ptr::read_volatile(&ring.0[rd]) } & 0x0fff;
             rd = (rd + 1) & (RING_LEN - 1);
             in_count += 1;
+            in_total += 1;
             if matches!(mode, Mode::Level) {
                 lv.raw(raw);
             }
@@ -319,6 +351,18 @@ fn main() -> ! {
                 send_clipped += 1;
             }
             if let Some(y) = dec.push(raw) {
+                if let Mode::Armed { start_at, utc_s } = mode {
+                    if in_total >= start_at + FILTER_DELAY_IN {
+                        let left = (period - 2) * FS_OUT;
+                        b.print(&format!("DATA {} {}", left * 2, utc_s));
+                        out = OutFifo { head: 0, tail: 0, len: 0, dropped: 0 };
+                        late = 0;
+                        max_lag = 0;
+                        send_clipped = 0;
+                        mode = Mode::Send { left };
+                        led(true);
+                    }
+                }
                 match &mut mode {
                     Mode::Level => lv.out(y),
                     Mode::Send { left } if *left > 0 => {
@@ -372,9 +416,10 @@ fn main() -> ! {
                     b.print(&s);
                 }
             }
-            Mode::Idle => {
-                // heartbeat
-                led(now % 2_000_000 < 50_000);
+            Mode::Idle | Mode::Armed { .. } => {
+                // heartbeat: one flash every 2 s, two while capturing periods
+                let ph = now % 2_000_000;
+                led(ph < 50_000 || (period > 0 && (200_000..250_000).contains(&ph)));
             }
         }
 
@@ -394,13 +439,59 @@ fn main() -> ! {
         };
         for &c in &buf[..n] {
             if c != b'\r' && c != b'\n' {
-                if line.len() < 16 {
+                if line.len() < 48 {
                     line.push(c as char);
                 }
                 continue;
             }
+            let t_rx = b.now();
             let cmd = core::mem::take(&mut line);
             let cmd = cmd.trim();
+            // time commands, which also work between periodic captures
+            if cmd == "s" {
+                let u = match clock.utc_us(t_rx) {
+                    Some(u) => format!("{}", u),
+                    None => String::from("-"),
+                };
+                b.print(&format!("TICK {} {}", t_rx, u));
+                continue;
+            }
+            if let Some(args) = cmd.strip_prefix('t') {
+                let mut it = args.split_whitespace().map(|v| v.parse::<i64>());
+                match (it.next(), it.next()) {
+                    (None, _) => {
+                        let s = match clock.utc_us(t_rx) {
+                            Some(u) => {
+                                let mut s = String::new();
+                                let _ = hms(u, &mut s);
+                                format!("TIME {} {} UTC  rate {:+.2} ppm  last sync {} s ago", u, s, clock.ppm(), clock.age_us(t_rx) / 1_000_000)
+                            }
+                            None => String::from("TIME - (not synced)"),
+                        };
+                        b.print(&s);
+                    }
+                    (Some(Ok(u)), Some(Ok(t))) if t >= 0 && (t as u64) <= t_rx => {
+                        let r = clock.sync(u, t as u64);
+                        let err = match r.error_us {
+                            Some(e) => format!("{}", e),
+                            None => String::from("-"),
+                        };
+                        b.print(&format!("SYNC error_us={} ppm={:+.2}{}", err, r.ppm, if r.rate_updated { " (rate measured)" } else { "" }));
+                        // re-arm the periodic capture against the corrected clock
+                        if matches!(mode, Mode::Armed { .. }) {
+                            mode = Mode::Idle;
+                        }
+                    }
+                    _ => b.print(&format!("?? {}  (t, or t<utc_us> <timer_us>)", cmd)),
+                }
+                continue;
+            }
+            if period > 0 {
+                period = 0;
+                mode = Mode::Idle;
+                b.print("-- periodic capture stopped");
+                continue;
+            }
             if matches!(mode, Mode::Level) {
                 mode = Mode::Idle;
                 b.print("-- level meter stopped");
@@ -423,6 +514,15 @@ fn main() -> ! {
                 mode = Mode::Send { left };
                 led(true);
                 break;
+            } else if let Some(p) = cmd.strip_prefix('p').and_then(|s| s.parse::<u32>().ok()) {
+                if !matches!(p, 15 | 30 | 60) {
+                    b.print("?? period must be 15, 30 or 60");
+                } else if !clock.is_synced() {
+                    b.print("?? the clock is not synced (s, then t<utc_us> <timer_us>)");
+                } else {
+                    period = p;
+                    b.print(&format!("-- capturing every {} s period ({} s each); any line but s / t stops", p, p - 2));
+                }
             } else if let Some(n) = cmd.strip_prefix('a').and_then(|s| s.parse::<u8>().ok()).filter(|&n| n <= 2) {
                 ch = n;
                 select_adc(ch);

@@ -39,6 +39,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("dsp") => dsp_test(),
+        Some("clock") => clock_test(),
         Some("decode") => decode_files(&args[2..]),
         _ => bench(args.iter().any(|a| a == "-v")),
     }
@@ -255,5 +256,45 @@ fn dsp_test() {
         ok &= pass;
         println!("   {}: {:?} (direct: {:?}) {}", c.name, got, want, if pass { "ok" } else { "FAIL" });
     }
+    println!("== {}", if ok { "all ok" } else { "FAILURES" });
+}
+
+/// The local clock: a timer 37 ppm fast, synced at 0 s, 90 s and 600 s from a true clock.
+fn clock_test() {
+    use q65bench::clock::{hms, next_boundary, Clock};
+    let mut ok = true;
+    let t0_utc: i64 = 1_797_000_000_000_000; // some UTC, us
+    let timer_at = |true_us: i64| -> u64 { 5_000_000 + (true_us as f64 * (1.0 + 37e-6)) as u64 };
+    let mut c = Clock::new();
+    println!("== clock: timer 37 ppm fast");
+    ok &= c.utc_us(123).is_none();
+    let r = c.sync(t0_utc, timer_at(0));
+    println!("   sync at 0 s: error {:?} us, ppm {:.1}", r.error_us, r.ppm);
+    for &(t, label) in &[(90_000_000i64, "90 s"), (600_000_000, "600 s")] {
+        let before = c.utc_us(timer_at(t)).unwrap() - (t0_utc + t);
+        let r = c.sync(t0_utc + t, timer_at(t));
+        println!("   at {label}: clock off by {:+.3} ms before the sync (report {:?} us); now {:.2} ppm (measured: {})",
+            before as f64 / 1000.0, r.error_us, r.ppm, r.rate_updated);
+        ok &= r.error_us == Some(before);
+    }
+    ok &= (c.ppm() + 37.0).abs() < 0.5 || (c.ppm() - 37.0).abs() < 0.5;
+    // after the rate is measured, an hour with no sync should stay within a few ms
+    let t = 600_000_000 + 3_600_000_000i64;
+    let err = c.utc_us(timer_at(t)).unwrap() - (t0_utc + t);
+    println!("   one hour after the last sync: off by {:+.3} ms", err as f64 / 1000.0);
+    ok &= err.abs() < 5_000;
+    // and the inverse: the timer reading for a UTC time
+    let back = c.timer_at(c.utc_us(timer_at(t)).unwrap()).unwrap() as i64 - timer_at(t) as i64;
+    println!("   timer_at(utc_us(timer)) - timer: {back} us");
+    ok &= back.abs() <= 2;
+    // period boundaries
+    for &(u, p, want) in &[(29_999_999i64, 30u32, 30_000_000i64), (30_000_000, 30, 60_000_000), (59_000_000, 15, 60_000_000), (-1, 60, 0)] {
+        let b = next_boundary(u, p);
+        ok &= b == want;
+        println!("   next {}s boundary after {} us: {} us {}", p, u, b, if b == want { "ok" } else { "FAIL" });
+    }
+    let mut s = String::new();
+    hms(t0_utc + 3_723_456_000, &mut s).unwrap();
+    println!("   hms: {s}");
     println!("== {}", if ok { "all ok" } else { "FAILURES" });
 }

@@ -9,6 +9,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod clock;
 pub mod dsp;
 
 use alloc::format;
