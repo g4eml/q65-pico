@@ -109,6 +109,11 @@ pub struct PcmI16 {
     bytes: &'static [u8],
     reads: core::cell::Cell<usize>,
 }
+impl PcmI16 {
+    pub fn new(bytes: &'static [u8]) -> Self {
+        Self { bytes, reads: core::cell::Cell::new(0) }
+    }
+}
 impl SampleSource for PcmI16 {
     fn len(&self) -> usize {
         self.bytes.len() / 2
@@ -400,3 +405,69 @@ pub fn run_all<P: Platform>(p: &mut P, store_buf: &mut [f32], verbose: bool, map
 
 /// Size of the spill store in f32 (the firmware's static buffer; the PC check uses the same).
 pub const STORE_F32: usize = 229_376 / 4;
+
+/// What the receiver decodes each period with (the radio app's Q65 settings).
+pub struct RxConfig {
+    pub period_s: u32,
+    /// 0..=4 = A..E
+    pub submode: u8,
+    pub fmin: f32,
+    pub fmax: f32,
+    /// Codewords of the `expect=` messages (tone-rank match when the blind decode fails).
+    pub expect: Vec<[i32; 63]>,
+}
+
+/// The outcome of one receiver decode.
+pub struct RxResult {
+    pub decoded: Option<q65beacon::Decoded>,
+    /// The decode came from the tone-rank match, not the blind decode.
+    pub template: bool,
+    pub ms: u32,
+    pub store_bytes: usize,
+    pub store_dropped: usize,
+}
+
+/// Polls the platform while the decoder runs; keeps no log.
+struct QuietLog<'p, P: Platform> {
+    p: &'p mut P,
+    last_idle: u64,
+}
+impl<P: Platform> DebugLog for QuietLog<'_, P> {
+    fn line(&mut self, _s: &str) {}
+    fn aborted(&mut self) -> bool {
+        let now = self.p.now_us();
+        if now - self.last_idle >= 2000 {
+            self.last_idle = now;
+            self.p.idle();
+        }
+        false
+    }
+}
+
+/// Decode one period: `pcm` is 8 kHz s16 little-endian starting at the period boundary.
+pub fn decode_rx<P: Platform>(p: &mut P, pcm: &'static [u8], cfg: &RxConfig, store_buf: &mut [f32]) -> RxResult {
+    let params = Params {
+        period_s: cfg.period_s,
+        submode: cfg.submode,
+        nominal_start_sample: 0,
+        sample_rate: 8000,
+        freq_min_hz: cfg.fmin,
+        freq_max_hz: cfg.fmax,
+        ..Params::default()
+    };
+    let src = PcmI16::new(pcm);
+    let mut store = RamStore::new(store_buf);
+    let t0 = p.now_us();
+    let decoded = {
+        let mut log = QuietLog { p: &mut *p, last_idle: t0 };
+        q65beacon::decode(&src, &mut store, &mut log, &params, Mode::BlindThenRank(&cfg.expect))
+    };
+    let ms = ((p.now_us() - t0) / 1000) as u32;
+    RxResult {
+        template: decoded.as_ref().is_some_and(|d| d.llh > 0.0),
+        decoded,
+        ms,
+        store_bytes: store.peak * 4,
+        store_dropped: store.dropped,
+    }
+}

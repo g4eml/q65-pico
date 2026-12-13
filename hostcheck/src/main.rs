@@ -41,6 +41,7 @@ fn main() {
         Some("dsp") => dsp_test(),
         Some("clock") => clock_test(),
         Some("decode") => decode_files(&args[2..]),
+        Some("rx") => rx_files(&args[2..]),
         _ => bench(args.iter().any(|a| a == "-v")),
     }
 }
@@ -108,6 +109,45 @@ fn decode_files(args: &[String]) {
             decoded += 1;
         }
         println!("   ({:.1} s of audio)", secs);
+    }
+    println!("== {} of {} decoded", decoded, files.len());
+}
+
+/// The receiver firmware's decode call (`q65bench::decode_rx`) on WAV files, with its heap peak.
+fn rx_files(args: &[String]) {
+    let mut cfg = q65bench::RxConfig { period_s: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new() };
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--period" => { i += 1; cfg.period_s = args[i].parse().expect("--period 15|30|60"); }
+            "--sub" => { i += 1; cfg.submode = args[i].as_bytes()[0].to_ascii_uppercase() - b'A'; }
+            "--fmin" => { i += 1; cfg.fmin = args[i].parse().unwrap(); }
+            "--fmax" => { i += 1; cfg.fmax = args[i].parse().unwrap(); }
+            "--expect" => { i += 1; cfg.expect.push(q65bench::codeword(&args[i]).expect("bad --expect message")); }
+            f => files.push(f.to_string()),
+        }
+        i += 1;
+    }
+    let mut store = vec![0f32; q65bench::STORE_F32];
+    let mut p = Pc(Instant::now());
+    let mut decoded = 0;
+    for f in &files {
+        let pcm: &'static [u8] = Box::leak(read_wav_8k(f).into_boxed_slice());
+        let base = CUR.load(Ordering::Relaxed);
+        PEAK.store(base, Ordering::Relaxed);
+        let r = q65bench::decode_rx(&mut p, pcm, &cfg, &mut store);
+        let name = f.rsplit('/').next().unwrap_or(f);
+        match &r.decoded {
+            Some(d) => {
+                decoded += 1;
+                println!("{name}: {} {:.0} Hz dt {:.2} snr {:.1}{}  heap {} B, store {} B{}", d.text, d.freq_hz, d.dt_s, d.snr_db,
+                    if r.template { " (T)" } else { "" }, PEAK.load(Ordering::Relaxed) - base, r.store_bytes,
+                    if r.store_dropped > 0 { " DROPPED" } else { "" });
+            }
+            None => println!("{name}: no decode  heap {} B, store {} B{}", PEAK.load(Ordering::Relaxed) - base, r.store_bytes,
+                if r.store_dropped > 0 { " DROPPED" } else { "" }),
+        }
     }
     println!("== {} of {} decoded", decoded, files.len());
 }
