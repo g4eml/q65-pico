@@ -151,9 +151,17 @@ powershell -ExecutionPolicy Bypass -File q65rx.ps1 -Port COM28 -Adc 2 -Mode 30B 
 
 The script syncs the Pico's clock, sends the settings (input, mode, search range `-FMin`/`-FMax`,
 expected messages), starts it with `g`, prints each decode line and appends it to `q65rx.log`, and
-resyncs the clock after each decode. In a terminal the same commands work by hand (Enter shows the
-menu; `i` the status; `d` sends the last capture as `DATA` / `END` for checking on the PC). Each period
-gives one line:
+resyncs the clock after each decode; it leaves the receiver running when it ends (`-Halt` stops it).
+In a terminal the same commands work by hand (Enter shows the menu; `i` the status; `d` sends the
+last capture as `DATA` / `END` for checking on the PC; `h` halts).
+
+The settings (mode, search range, expected messages, input, auto start) are kept in the last 4 KiB
+sector of flash and saved whenever they change (only if they differ; they apply from the next
+period). After `g` the receiver starts by itself at every power-up, as soon as the SD card is ready
+and it has the time: there is no battery clock, so for now that is the first sync from the PC
+(`q65time.ps1 -Sync` is enough), later the GPS. `h` stops it and turns the auto start off.
+
+Each period gives one line:
 
 ```
 RX 17:58:00 Q65-30B  CQ GB3MHZ JO02  1063 Hz  dt 1.26 s  snr 5.2 dB  [3.2 s]

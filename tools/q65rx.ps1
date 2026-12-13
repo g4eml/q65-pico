@@ -7,8 +7,10 @@
 .DESCRIPTION
   The Pico captures and decodes every period itself; this script only gives it the time (until a GPS
   does) and its settings, then prints each RX line with the Pico clock's offset from the PC.  After
-  each decode it resyncs the Pico's clock (-NoResync only measures).  Ctrl+C or -Count ends it and
-  stops the receiver.  Close any terminal that has the port open first.
+  each decode it resyncs the Pico's clock (-NoResync only measures).  The Pico keeps the settings in
+  flash and, after this script's "g", starts by itself at every power-up once it has the time; the
+  script leaves it running when it ends (Ctrl+C or -Count) unless -Halt is given.  Close any terminal
+  that has the port open first.
 
     powershell -ExecutionPolicy Bypass -File q65rx.ps1 -Port COM25 -Adc 2 -Mode 30B -Expect "CQ GB3MHZ JO02"
 
@@ -21,6 +23,7 @@
 .PARAMETER Count     Stop after this many periods (0 = until Ctrl+C).
 .PARAMETER NoResync  Set the Pico's clock only at the start.
 .PARAMETER Log       Also append the RX lines to this file (default: q65rx.log next to this script).
+.PARAMETER Halt      Stop the receiver (and its auto start) when the script ends.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Port,
@@ -31,7 +34,8 @@ param(
     [string[]]$Expect = @(),
     [int]$Count = 0,
     [switch]$NoResync,
-    [string]$Log = ""
+    [string]$Log = "",
+    [switch]$Halt
 )
 $ErrorActionPreference = "Stop"
 if ($Log -eq "") { $Log = Join-Path $PSScriptRoot "q65rx.log" }
@@ -87,7 +91,7 @@ $sp.ReadTimeout = 5000
 $sp.Open()
 try {
     Start-Sleep -Milliseconds 500
-    $sp.Write("`r")                    # stops a receiver left running
+    $sp.Write("`r")                    # ends a half-typed line
     Start-Sleep -Milliseconds 300
     $sp.DiscardInBuffer()
 
@@ -121,6 +125,6 @@ try {
     }
 }
 finally {
-    try { $sp.Write("`r") } catch { }   # stop the receiver
+    if ($Halt) { try { $sp.Write("h`r"); Start-Sleep -Milliseconds 300 } catch { } }
     $sp.Close()
 }

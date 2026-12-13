@@ -18,16 +18,23 @@
 //! Time comes from the USB serial port for now (a GPS later): the same `s` / `t` sync as the
 //! capture firmware (tools/q65time.ps1, tools/q65rx.ps1).
 //!
+//! Settings (mode, search range, expected messages, input, auto start) are kept in the last 4 KiB
+//! sector of flash: after `g` the receiver starts by itself at every power-up, as soon as the SD
+//! card is ready and it has the time (from the PC for now; a GPS later).  Changes apply from the
+//! next period and are saved at once.
+//!
 //! Commands (type them and press Enter):
 //!   m30B          mode: period 15 / 30 / 60 and submode A..E (default 30B)
 //!   f600 1800     frequency search range, Hz (default 600 to 1800)
 //!   xCQ GB3MHZ JO02   add an expected message (up to 3); x alone clears them
-//!   g             go: decode every period (needs the clock synced); any line but s, t, i, d stops it
+//!   g             go: decode every period, now and after every power-up (once the clock is set)
+//!   h             halt, and no auto start
 //!   s / tU T / t  clock: read the timer, sync (UTC U us was timer T us), show the time
 //!   i             status: settings, clock, SD card, capture and memory figures
 //!   d             send the last capture: `DATA <bytes> <unix s>`, the bytes, `END`
 //!   l             level meter once a second (Enter stops it)
 //!   aN            ADC input N: 0 = GPIO26 (pin 31, the default), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34)
+//!   (s, t, i, d and the settings commands work while running; l stops with the next line)
 //!   Enter         the menu
 //! Each period gives one line: `RX hh:mm:ss <mode> <message> <freq> <dt> <snr> <decode time>`, or
 //! `no decode`.  A fault or panic is saved in the watchdog scratch registers and the board restarts;
@@ -825,6 +832,127 @@ fn sd_start(b: &mut Board, card: Card, peri_hz: u32) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// settings, kept in the last 4 KiB sector of flash
+
+/// Flash offset of the settings sector (the firmware is far below it).
+const SET_OFFS: u32 = 0x003F_F000;
+const XIP_BASE: u32 = 0x1000_0000;
+const SET_MAGIC: u32 = 0x5336_3551; // "Q65S"
+const SET_VERSION: u32 = 1;
+const SET_BYTES: usize = 256; // one flash page
+const MSG_MAX: usize = 39;
+
+/// Boot ROM flash functions, looked up before they are needed (the lookup code is in flash).
+#[derive(Clone, Copy)]
+struct FlashFns {
+    connect: unsafe extern "C" fn(),
+    exit_xip: unsafe extern "C" fn(),
+    erase: unsafe extern "C" fn(u32, usize, u32, u8),
+    program: unsafe extern "C" fn(u32, *const u8, usize),
+    flush: unsafe extern "C" fn(),
+}
+static mut FLASH_FNS: MaybeUninit<FlashFns> = MaybeUninit::uninit();
+
+/// Erase the 4 KiB sector at flash offset `offs` and program its first page from `data`, then
+/// restore the fast XIP read set up at boot.  Runs from RAM and touches no flash: the caller holds
+/// interrupts off (the timer interrupt's code is in flash), about 50 ms, less than the ADC ring holds.
+#[inline(never)]
+#[link_section = ".data.ramfunc"]
+unsafe fn flash_page_write(f: *const FlashFns, offs: u32, data: *const u8) {
+    const QMI: usize = 0x400d_0000;
+    let m0 = [(QMI + 0x0c) as *mut u32, (QMI + 0x10) as *mut u32, (QMI + 0x14) as *mut u32]; // TIMING, RFMT, RCMD
+    let (t, rf, rc) = (read_volatile(m0[0]), read_volatile(m0[1]), read_volatile(m0[2]));
+    let f = read_volatile(f);
+    (f.connect)();
+    (f.exit_xip)();
+    (f.erase)(offs, 4096, 4096, 0x20);
+    (f.program)(offs, data, SET_BYTES);
+    (f.flush)();
+    write_volatile(m0[0], t);
+    write_volatile(m0[1], rf);
+    write_volatile(m0[2], rc);
+}
+
+fn fnv1a(b: &[u8]) -> u32 {
+    b.iter().fold(0x811c_9dc5u32, |h, &x| (h ^ x as u32).wrapping_mul(0x0100_0193))
+}
+
+impl Settings {
+    fn defaults() -> Self {
+        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 0, auto: false }
+    }
+    fn to_bytes(&self) -> [u8; SET_BYTES] {
+        let mut b = [0xFFu8; SET_BYTES];
+        let mut put = |o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(0, SET_MAGIC);
+        put(4, SET_VERSION);
+        put(8, self.period);
+        put(12, self.submode as u32);
+        put(16, self.fmin.to_bits());
+        put(20, self.fmax.to_bits());
+        put(24, self.adc as u32);
+        put(28, self.auto as u32);
+        put(32, self.expect.len() as u32);
+        for i in 0..3 {
+            let o = 36 + i * (MSG_MAX + 1);
+            b[o..o + MSG_MAX + 1].fill(0);
+            if let Some((m, _)) = self.expect.get(i) {
+                let m = m.as_bytes();
+                b[o..o + m.len().min(MSG_MAX)].copy_from_slice(&m[..m.len().min(MSG_MAX)]);
+            }
+        }
+        let end = 36 + 3 * (MSG_MAX + 1);
+        let crc = fnv1a(&b[..end]);
+        b[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+    /// The settings in flash, if there are valid ones.
+    fn load() -> Option<Self> {
+        let b: &[u8] = unsafe { core::slice::from_raw_parts((XIP_BASE + SET_OFFS) as *const u8, SET_BYTES) };
+        let get = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let end = 36 + 3 * (MSG_MAX + 1);
+        if get(0) != SET_MAGIC || get(4) != SET_VERSION || get(end) != fnv1a(&b[..end]) {
+            return None;
+        }
+        let period = get(8);
+        let submode = get(12);
+        let adc = get(24);
+        let n = get(32) as usize;
+        if !matches!(period, 15 | 30 | 60) || submode > 4 || adc > 2 || n > 3 {
+            return None;
+        }
+        let mut expect = Vec::new();
+        for i in 0..n {
+            let o = 36 + i * (MSG_MAX + 1);
+            let raw = &b[o..o + MSG_MAX];
+            let len = raw.iter().position(|&c| c == 0).unwrap_or(MSG_MAX);
+            let msg = String::from(core::str::from_utf8(&raw[..len]).ok()?);
+            let cw = codeword(&msg)?;
+            expect.push((msg, cw));
+        }
+        Some(Settings {
+            period,
+            submode: submode as u8,
+            fmin: f32::from_bits(get(16)),
+            fmax: f32::from_bits(get(20)),
+            expect,
+            adc: adc as u8,
+            auto: get(28) == 1,
+        })
+    }
+    /// Keep these settings in flash (nothing is written if they are already there).
+    fn save(&self) -> bool {
+        let page = self.to_bytes();
+        let now: &[u8] = unsafe { core::slice::from_raw_parts((XIP_BASE + SET_OFFS) as *const u8, SET_BYTES) };
+        if now == &page[..] {
+            return false;
+        }
+        cortex_m::interrupt::free(|_| unsafe { flash_page_write(addr_of!(FLASH_FNS) as *const FlashFns, SET_OFFS, page.as_ptr()) });
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // board
 
 type Bus = hal::usb::UsbBus;
@@ -982,6 +1110,10 @@ struct Settings {
     fmin: f32,
     fmax: f32,
     expect: Vec<(String, [i32; 63])>,
+    /// ADC input 0..2
+    adc: u8,
+    /// Decode every period from power-up, as soon as the clock and the SD card are ready.
+    auto: bool,
 }
 
 impl Settings {
@@ -990,21 +1122,23 @@ impl Settings {
     }
 }
 
-fn menu(b: &mut Board, st: &Settings, ch: u8, sd_msg: &str) {
+fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("");
     b.print(&format!(
-        "Q65 receiver: Q65-{}  {:.0}-{:.0} Hz  ADC{} ({})  expect: {}",
+        "Q65 receiver: Q65-{}  {:.0}-{:.0} Hz  ADC{} ({})  auto start {}  expect: {}",
         st.mode(),
         st.fmin,
         st.fmax,
-        ch,
-        PIN_NAME[ch as usize],
+        st.adc,
+        PIN_NAME[st.adc as usize],
+        if st.auto { "on" } else { "off" },
         if st.expect.is_empty() { String::from("-") } else { st.expect.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(" / ") }
     ));
     b.print(&format!("  SD card: {}", sd_msg));
     b.print("  m30B  mode (period 15/30/60, submode A-E)     f600 1800  search range, Hz");
     b.print("  xCQ GB3MHZ JO02  add an expected message (x alone clears)");
-    b.print("  g     go: decode every period (the clock must be synced); any line but s/t/i/d stops");
+    b.print("  g     go: decode every period, now and from every power-up once the clock is set");
+    b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
     b.print("  s / t<utc_us> <timer_us> / t   clock (q65time.ps1 -Sync sets it)");
     b.print("  i  status    d  send the last capture    l  level meter    a0/a1/a2  input GPIO26/27/28");
     if let Some(f) = last_fault() {
@@ -1015,7 +1149,12 @@ fn menu(b: &mut Board, st: &Settings, ch: u8, sd_msg: &str) {
 fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
     let (clock, isr, cnt) = with_rx(|r| (r.clock, r.isr_max_us, r.isr_count));
     let now = timer_us();
-    let mut s = format!("-- Q65-{} {}; ", st.mode(), if running { "running" } else { "stopped" });
+    let mut s = format!(
+        "-- Q65-{} {} (auto start {}); ",
+        st.mode(),
+        if running { "running" } else { "stopped" },
+        if st.auto { "on" } else { "off" }
+    );
     match clock.utc_us(now) {
         Some(u) => {
             let _ = hms(u, &mut s);
@@ -1196,9 +1335,24 @@ fn main() -> ! {
         }
     }
 
-    let mut st = Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new() };
-    let mut ch: u8 = 0;
+    // the boot ROM's flash functions, for writing the settings
+    unsafe {
+        use hal::rom_data as r;
+        (*addr_of_mut!(FLASH_FNS)).write(FlashFns {
+            connect: r::connect_internal_flash::ptr(),
+            exit_xip: r::flash_exit_xip::ptr(),
+            erase: r::flash_range_erase::ptr(),
+            program: r::flash_range_program::ptr(),
+            flush: r::flash_flush_cache::ptr(),
+        });
+    }
+    let (mut st, from_flash) = match Settings::load() {
+        Some(s) => (s, true),
+        None => (Settings::defaults(), false),
+    };
+    select_adc(st.adc);
     let mut running = false;
+    let mut said_waiting = false;
     let mut metering = false;
     let mut last: Option<Done> = None;
     let mut line = String::new();
@@ -1222,6 +1376,20 @@ fn main() -> ! {
                 Err(e) => format!("NOT READY ({}); check it and restart", e),
             };
             b.print(&format!("-- SD card: {}", sd_msg));
+            b.print(if from_flash { "-- settings from flash" } else { "-- default settings (none in flash yet)" });
+        }
+
+        // ---- auto start: as soon as the card and the clock are ready ----
+        if st.auto && !running && sd().is_some() {
+            if with_rx(|r| r.clock.is_synced()) {
+                let p = st.period;
+                with_rx(|r| r.period = p);
+                running = true;
+                b.print(&format!("-- auto start: decoding every Q65-{} period", st.mode()));
+            } else if !said_waiting {
+                said_waiting = true;
+                b.print("-- auto start: waiting for the time (q65time.ps1 -Sync or q65rx.ps1 now, a GPS later)");
+            }
         }
 
         // ---- a finished capture: decode it ----
@@ -1279,7 +1447,7 @@ fn main() -> ! {
         // ---- commands ----
         let open = b.serial.dtr();
         if open && !was_open {
-            menu(&mut b, &st, ch, &sd_msg);
+            menu(&mut b, &st, &sd_msg);
         }
         was_open = open;
         let mut buf = [0u8; 64];
@@ -1366,7 +1534,32 @@ fn main() -> ! {
                 }
                 continue;
             }
-            if running {
+            if metering {
+                metering = false;
+                with_rx(|r| r.level = None);
+                b.print("-- level meter stopped");
+                continue;
+            }
+            let mut changed = false;
+            if cmd == "g" {
+                st.auto = true;
+                changed = true;
+                if running {
+                    b.print(&format!("-- decoding every Q65-{} period (already running); auto start on", st.mode()));
+                } else if sd().is_none() {
+                    b.print(&format!("-- auto start on; waiting for the SD card: {}", sd_msg));
+                } else if !with_rx(|r| r.clock.is_synced()) {
+                    said_waiting = true;
+                    b.print("-- auto start on; waiting for the time (q65time.ps1 -Sync, or s then t<utc_us> <timer_us>)");
+                } else {
+                    let p = st.period;
+                    with_rx(|r| r.period = p);
+                    running = true;
+                    b.print(&format!("-- decoding every Q65-{} period; auto start on", st.mode()));
+                }
+            } else if cmd == "h" {
+                st.auto = false;
+                changed = true;
                 running = false;
                 with_rx(|r| {
                     r.period = 0;
@@ -1374,26 +1567,7 @@ fn main() -> ! {
                         r.state = RecState::Idle;
                     }
                 });
-                b.print("-- stopped (a capture in progress still finishes and is decoded)");
-                continue;
-            }
-            if metering {
-                metering = false;
-                with_rx(|r| r.level = None);
-                b.print("-- level meter stopped");
-                continue;
-            }
-            if cmd == "g" {
-                if sd().is_none() {
-                    b.print(&format!("?? SD card: {}", sd_msg));
-                } else if !with_rx(|r| r.clock.is_synced()) {
-                    b.print("?? the clock is not synced (q65time.ps1 -Sync, or s then t<utc_us> <timer_us>)");
-                } else {
-                    let p = st.period;
-                    with_rx(|r| r.period = p);
-                    running = true;
-                    b.print(&format!("-- decoding every Q65-{} period; any line but s, t, i, d stops", st.mode()));
-                }
+                b.print("-- halted, auto start off (a capture in progress still finishes and is decoded)");
             } else if let Some(m) = cmd.strip_prefix('m') {
                 let (num, sub) = m.split_at(m.len().saturating_sub(1));
                 let sub = sub.bytes().next().map(|c| c.to_ascii_uppercase());
@@ -1401,6 +1575,16 @@ fn main() -> ! {
                     (Ok(p @ (15 | 30 | 60)), Some(c @ b'A'..=b'E')) => {
                         st.period = p;
                         st.submode = c - b'A';
+                        changed = true;
+                        if running {
+                            // from the next boundary of the new period
+                            with_rx(|r| {
+                                r.period = p;
+                                if matches!(r.state, RecState::Armed { .. }) {
+                                    r.state = RecState::Idle;
+                                }
+                            });
+                        }
                         b.print(&format!("-- mode Q65-{}", st.mode()));
                     }
                     _ => b.print("?? mode is period (15, 30, 60) and submode (A-E), e.g. m30B"),
@@ -1410,6 +1594,7 @@ fn main() -> ! {
                 if v.len() == 2 && v[0] >= 100.0 && v[1] > v[0] && v[1] <= 3500.0 {
                     st.fmin = v[0];
                     st.fmax = v[1];
+                    changed = true;
                     b.print(&format!("-- search {:.0} to {:.0} Hz", st.fmin, st.fmax));
                 } else {
                     b.print("?? f<low Hz> <high Hz>, e.g. f600 1800");
@@ -1418,7 +1603,12 @@ fn main() -> ! {
                 let msg = x.trim().to_ascii_uppercase();
                 if msg.is_empty() {
                     st.expect.clear();
+                    changed = true;
                     b.print("-- no expected messages");
+                } else if msg.len() > MSG_MAX {
+                    b.print("?? message too long");
+                } else if st.expect.iter().any(|e| e.0 == msg) {
+                    b.print(&format!("-- expect {} (already)", msg));
                 } else if st.expect.len() >= 3 {
                     b.print("?? three expected messages already (x alone clears them)");
                 } else {
@@ -1426,6 +1616,7 @@ fn main() -> ! {
                         Some(cw) => {
                             b.print(&format!("-- expect {}", msg));
                             st.expect.push((msg, cw));
+                            changed = true;
                         }
                         None => b.print(&format!("?? cannot encode {}", msg)),
                     }
@@ -1436,14 +1627,18 @@ fn main() -> ! {
                 with_rx(|r| r.level = Some(Level::new()));
                 metering = true;
             } else if let Some(n) = cmd.strip_prefix('a').and_then(|s| s.parse::<u8>().ok()).filter(|&n| n <= 2) {
-                ch = n;
-                select_adc(ch);
-                b.print(&format!("-- input ADC{} ({})", ch, PIN_NAME[ch as usize]));
+                st.adc = n;
+                select_adc(n);
+                changed = true;
+                b.print(&format!("-- input ADC{} ({})", n, PIN_NAME[n as usize]));
             } else if cmd.is_empty() {
-                menu(&mut b, &st, ch, &sd_msg);
+                menu(&mut b, &st, &sd_msg);
             } else {
                 b.print(&format!("?? {}", cmd));
-                menu(&mut b, &st, ch, &sd_msg);
+                menu(&mut b, &st, &sd_msg);
+            }
+            if changed && st.save() {
+                b.print("-- settings saved in flash");
             }
         }
     }
