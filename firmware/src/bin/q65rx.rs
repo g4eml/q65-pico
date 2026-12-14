@@ -19,7 +19,8 @@
 //! capture firmware (tools/q65time.ps1, tools/q65rx.ps1).
 //!
 //! Settings (mode, search range, AP messages, input, auto start, clock rate) are kept in the
-//! second-last 4 KiB sector of flash: after `g` the receiver starts by itself at every power-up, as
+//! second-last 4 KiB sector of flash: the receiver starts by itself at every power-up (auto start
+//! is on by default; `h` turns it off, `g` on again), as
 //! soon as the SD card is ready and it has the time (from a GPS or the PC).  Changes apply from the
 //! next period and are saved at once.
 //!
@@ -181,6 +182,8 @@ struct Rx {
     isr_count: u32,
     level: Option<Level>,
     gps: Gps,
+    /// The clock was set by hand (`z`) and has had no GPS or PC sync since.
+    manual: bool,
 }
 
 static mut RX: MaybeUninit<Rx> = MaybeUninit::uninit();
@@ -483,6 +486,7 @@ impl Rx {
             return;
         }
         let rep = self.clock.sync(r.utc_s * 1_000_000, edge);
+        self.manual = false;
         let g = &mut self.gps;
         g.syncs += 1;
         g.sync_at = edge;
@@ -1194,7 +1198,7 @@ fn fnv1a(b: &[u8]) -> u32 {
 
 impl Settings {
     fn defaults() -> Self {
-        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 2, auto: false, ppm: None, rot: 1, cal: None, cw: false }
+        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 2, auto: true, ppm: None, rot: 1, cal: None, cw: false }
     }
     fn to_bytes(&self) -> [u8; SET_BYTES] {
         let mut b = [0xFFu8; SET_BYTES];
@@ -1409,8 +1413,6 @@ enum Page {
 enum Act {
     Menu,
     Back,
-    Start,
-    Stop,
     Period(u32),
     Sub(u8),
     Flip,
@@ -1434,23 +1436,20 @@ enum Act {
 type Btn = (i32, i32, i32, i32, &'static str, Act);
 
 const MAIN_BTNS: [Btn; 1] = [(376, 0, 104, 44, "Menu", Act::Menu)];
-const SET_BTNS: [Btn; 16] = [
+const SET_BTNS: [Btn; 13] = [
     (376, 0, 104, 44, "Back", Act::Back),
-    (10, 56, 150, 48, "Start", Act::Start),
-    (170, 56, 150, 48, "Stop", Act::Stop),
-    (330, 56, 140, 48, "Manual Sync", Act::Zero),
-    (130, 116, 90, 48, "15 s", Act::Period(15)),
-    (230, 116, 90, 48, "30 s", Act::Period(30)),
-    (330, 116, 90, 48, "60 s", Act::Period(60)),
-    (130, 176, 60, 48, "A", Act::Sub(0)),
-    (200, 176, 60, 48, "B", Act::Sub(1)),
-    (270, 176, 60, 48, "C", Act::Sub(2)),
-    (340, 176, 60, 48, "D", Act::Sub(3)),
-    (410, 176, 60, 48, "E", Act::Sub(4)),
-    (10, 252, 90, 56, "CW ID", Act::Cw),
-    (110, 252, 80, 56, "Flip", Act::Flip),
-    (200, 252, 120, 56, "Calibrate", Act::Calibrate),
-    (330, 252, 140, 56, "AP messages", Act::Expect),
+    (130, 64, 90, 48, "15 s", Act::Period(15)),
+    (230, 64, 90, 48, "30 s", Act::Period(30)),
+    (330, 64, 90, 48, "60 s", Act::Period(60)),
+    (130, 140, 60, 48, "A", Act::Sub(0)),
+    (200, 140, 60, 48, "B", Act::Sub(1)),
+    (270, 140, 60, 48, "C", Act::Sub(2)),
+    (340, 140, 60, 48, "D", Act::Sub(3)),
+    (410, 140, 60, 48, "E", Act::Sub(4)),
+    (10, 220, 90, 56, "CW ID", Act::Cw),
+    (110, 220, 80, 56, "Flip", Act::Flip),
+    (200, 220, 120, 56, "Calibrate", Act::Calibrate),
+    (330, 220, 140, 56, "AP messages", Act::Expect),
 ];
 const EXP_BTNS: [Btn; 5] = [
     (376, 0, 104, 44, "Back", Act::Back),
@@ -1532,6 +1531,8 @@ struct Screen {
     // set by the main code
     mode: String,
     running: bool,
+    /// Auto start on: starts by itself once it has the time.
+    auto: bool,
     decoding: bool,
     cw: bool,
     /// Drawing time: longest update, and the total during the current / last decode.
@@ -1562,6 +1563,7 @@ impl Screen {
             last_s: u64::MAX,
             mode: String::new(),
             running: false,
+            auto: true,
             decoding: false,
             cw: false,
             draw_max_us: 0,
@@ -1662,13 +1664,11 @@ impl Screen {
                 if self.decoding {
                     self.text_at(110, 12, "(after this decode)", FG, BG, 19);
                 }
-                self.text_at(10, 130, "Period", FG, BG, 6);
-                self.text_at(10, 190, "Submode", FG, BG, 7);
-                let (p, sub, run) = (self.period(), self.submode(), self.running);
+                self.text_at(10, 78, "Period", FG, BG, 6);
+                self.text_at(10, 154, "Submode", FG, BG, 7);
+                let (p, sub) = (self.period(), self.submode());
                 for b in SET_BTNS.iter() {
                     let on = match b.5 {
-                        Act::Start => run,
-                        Act::Stop => !run,
                         Act::Period(x) => x == p,
                         Act::Sub(x) => x == sub,
                         Act::Cw => self.cw,
@@ -1790,6 +1790,10 @@ impl Screen {
                 btns.push((10, EXP_ROW_Y + i as i32 * EXP_ROW_PITCH, 380, 40, "", Act::Row(i as u8)));
             }
         }
+        if self.page == Page::Main && waiting_for_time() {
+            // the clock rows, while there is no GPS or PC time: set the clock to 00:00:00
+            btns.push((0, 0, TOP_COLS as i32 * 10, 2 * ROW_H + 2, "", Act::Zero));
+        }
         let Some(act) = btns.iter().find(|b| x >= b.0 && x < b.0 + b.2 && y >= b.1 && y < b.1 + b.3).map(|b| b.5) else {
             return;
         };
@@ -1865,14 +1869,6 @@ impl Screen {
                     return;
                 }
             }
-            Act::Start => {
-                self.cmds.push(String::from("g"));
-                self.running = true;
-            }
-            Act::Stop => {
-                self.cmds.push(String::from("h"));
-                self.running = false;
-            }
             Act::Period(p) => {
                 self.mode = format!("{}{}", p, (b'A' + self.submode()) as char);
                 self.cmds.push(format!("m{}", self.mode));
@@ -1883,8 +1879,12 @@ impl Screen {
             }
             Act::Flip => self.cmds.push(String::from("r")),
             Act::Calibrate => self.page = Page::Cal(0),
-            // the time of the tap, as a decode may hold up the command for a while
-            Act::Zero => self.cmds.push(format!("z {}", timer_us())),
+            // the time of the tap, as a decode may hold up the command for a while; the clock line
+            // shows the new time at once
+            Act::Zero => {
+                self.cmds.push(format!("z {}", timer_us()));
+                self.last_s = u64::MAX;
+            }
             Act::Cw => {
                 self.cw = !self.cw;
                 self.cmds.push(String::from(if self.cw { "w1" } else { "w0" }));
@@ -1909,7 +1909,7 @@ impl Screen {
     }
 
     fn update(&mut self, now: u64) {
-        let (utc, gps_time, ppm) = with_rx(|r| (r.clock.utc_us(now), r.gps.has_time(now), r.clock.ppm()));
+        let (utc, gps_time, ppm, manual) = with_rx(|r| (r.clock.utc_us(now), r.gps.has_time(now), r.clock.ppm(), r.manual));
         let mut r0 = String::new();
         match utc {
             Some(u) => {
@@ -1922,8 +1922,10 @@ impl Screen {
             "decoding"
         } else if self.running {
             "running"
+        } else if self.auto {
+            "waiting"
         } else {
-            "stopped"
+            "halted (g starts)"
         };
         let _ = write!(r0, " UTC  Q65-{}  {}", self.mode, state);
         self.set_row(0, r0, Rgb565::WHITE);
@@ -1931,7 +1933,9 @@ impl Screen {
         let (r1, c1) = if sd().is_none() {
             (String::from("SD card not ready"), Rgb565::RED)
         } else if utc.is_none() {
-            (String::from("NO TIME: waiting for GPS or PC"), Rgb565::RED)
+            (String::from("NO TIME: tap here to set 00:00:00"), Rgb565::RED)
+        } else if manual {
+            (String::from("Time set by hand: tap to set 00:00:00"), Rgb565::RED)
         } else if gps_time {
             (format!("GPS time (PPS)  {:+.2} ppm", ppm), Rgb565::GREEN)
         } else if self.cal.is_none() {
@@ -1954,6 +1958,11 @@ impl Screen {
         self.lcd.fill_rect(0, BAR_Y, done, BAR_H, Rgb565::new(0, 32, 31));
         self.lcd.fill_rect(done, BAR_Y, w - done, BAR_H, Rgb565::new(12, 25, 12));
     }
+}
+
+/// No time yet, or only a hand-set one: the main page's clock rows set 00:00:00 when tapped.
+fn waiting_for_time() -> bool {
+    with_rx(|r| !r.clock.is_synced() || r.manual)
 }
 
 fn led(on: bool) {
@@ -2398,6 +2407,7 @@ fn main() -> ! {
             isr_count: 0,
             level: None,
             gps: Gps::new(timer_us()),
+            manual: false,
         });
     }
     // GPS: UART1 on GPIO4 (TX) / GPIO5 (RX), PPS on GPIO3
@@ -2456,6 +2466,7 @@ fn main() -> ! {
     }
     b.screen.mode = st.mode();
     b.screen.cw = st.cw;
+    b.screen.auto = st.auto;
     b.screen.rot = st.rot;
     b.screen.cal = st.cal;
     // the AP messages: those in flash until EXPECT.TXT is read
@@ -2536,7 +2547,7 @@ fn main() -> ! {
                 b.print(&format!("-- auto start: decoding every Q65-{} period", st.mode()));
             } else if !said_waiting {
                 said_waiting = true;
-                b.print("-- auto start: waiting for the time (GPS fix with PPS, or q65time.ps1 -Sync)");
+                b.print("-- auto start: waiting for the time (GPS fix with PPS, q65time.ps1 -Sync, or tap the clock for 00:00:00)");
             }
         }
 
@@ -2665,6 +2676,7 @@ fn main() -> ! {
                     (Some(Ok(u)), Some(Ok(t))) if t >= 0 && (t as u64) <= t_rx => {
                         let r = with_rx(|r| {
                             let rep = r.clock.sync(u, t as u64);
+                            r.manual = false;
                             // re-arm against the corrected clock
                             if matches!(r.state, RecState::Armed { .. }) {
                                 r.state = RecState::Idle;
@@ -2687,6 +2699,7 @@ fn main() -> ! {
                 let u = with_rx(|r| {
                     let day = r.clock.utc_us(t).map_or(0, |u| u.div_euclid(86_400_000_000) * 86_400_000_000);
                     r.clock.set(day, t);
+                    r.manual = true;
                     if matches!(r.state, RecState::Armed { .. }) {
                         r.state = RecState::Idle;
                     }
@@ -2930,6 +2943,7 @@ fn main() -> ! {
             if changed {
                 b.screen.mode = st.mode();
                 b.screen.cw = st.cw;
+                b.screen.auto = st.auto;
                 b.screen.last_s = u64::MAX;
                 if b.screen.page == Page::Settings {
                     b.screen.dirty = true;

@@ -26,17 +26,19 @@ The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (
    as a USB serial COM port.
 4. **Set the time**, unless a GPS with a fix and PPS is connected (Windows, from `tools/`):
    `powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COMn -Sync`.
-5. **Set it up and start it**, from the touch screen or a serial terminal:
+5. **Set it up**, from the touch screen or a serial terminal (it starts by itself once it has the
+   time):
    - touch screen: the first touch starts the touch calibration (three crosses); then use Menu →
-     Settings: period and submode, CW ID, AP messages, Start;
+     Settings: period and submode, CW ID, AP messages;
    - serial terminal: Enter shows the menu; for example `m30B`, `xCQ GB3MHZ JO02` (an AP
-     message), `w1` (CW ID), then `g` to start.
+     message), `w1` (CW ID).
 
    Or run `q65rx.ps1 -Port COMn -Mode 30B -Expect "CQ GB3MHZ JO02"` to do both of the last two steps
    and log the decodes.
 
-The settings are kept in flash. After `g` it starts by itself at each power-up, as soon as it has
-the time.
+The settings are kept in flash. It starts by itself at each power-up, as soon as it has the time.
+With no GPS or PC, tap the clock at the top left of the main page to set it to 00:00:00 by hand
+(at the start of a minute by another clock).
 
 ## Cases
 
@@ -222,7 +224,8 @@ The settings (mode, search range, AP messages, input, auto start, and the timer'
 rate error) are kept in the
 second-last 4 KiB sector of flash (not the last: the RP2350-E10 workaround block every UF2 carries,
 addressed to 0x10ffff00, lands there on 4 MB of flash and erases it at each flash) and saved whenever they change (only if they differ; they apply from the next
-period). After `g` the receiver starts by itself at every power-up, as soon as the SD card is ready
+period). The receiver starts by itself at every power-up (auto start is on by default, and `g` turns
+it back on), as soon as the SD card is ready
 and it has the time: there is no battery clock, so that is the GPS's first sync (a fix with PPS)
 or the first sync from the PC (`q65time.ps1 -Sync` is enough). `h` stops it and turns the auto start
 off.
@@ -298,10 +301,9 @@ also during a decode: about 2% of the decode time (304 ms in a 13.5 s decode).
 Touch (XPT2046, `firmware/src/touch.rs`, the filtering of the board's C++ `Touch_XPT2046_Filtered`:
 7 samples, medians, a pressure threshold, 50 ms hold) is read every 30 ms, about 0.2 ms each time,
 at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; the selected buttons
-green): Start / Stop, period 15 / 30 / 60 s, submode A to E, Manual Sync (the clock to 00:00:00 at
-the tap, as `z`), CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), AP messages (the
+green): period 15 / 30 / 60 s, submode A to E, CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), AP messages (the
 AP messages page, above), and Back. The buttons send
-the serial commands (`g`, `h`, `m30B`, `z`, `w1`, `r`, `e…`, `x…`), so the settings are saved the same way; a change during a decode shows
+the serial commands (`m30B`, `w1`, `r`, `e…`, `x…`), so the settings are saved the same way; a change during a decode shows
 at once and applies after the decode. The input is not on the screen (GPIO28 unless changed by
 serial).
 
@@ -309,7 +311,12 @@ Calibration: until there is one, the main page says "Touch the screen to calibra
 starts it: three crosses (top left, top right, bottom left). The result is kept in flash (sent as
 `cal R S X0 X1 Y0 Y1`, which can also be typed) and follows the picture when it is flipped.
 
-A hand-set clock (Manual Sync, `z`) keeps the measured rate, and the next sync from the PC only sets
+While there is no GPS or PC time (none at all, or only a hand-set one), the main page's clock rows
+say so in red, and tapping them sets the clock to 00:00:00 at the tap (as `z`); once the GPS or the
+PC has set the time, the tap does nothing. There are no Start / Stop buttons: the receiver runs
+whenever it has the time (`h` / `g` by serial halt it / let it run again).
+
+A hand-set clock (the tap, or `z`) keeps the measured rate, and the next sync from the PC only sets
 the time: a rate is measured again from the sync after that.
 
 Each period gives one line:
