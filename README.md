@@ -28,7 +28,7 @@ The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (
    `powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COMn -Sync`.
 5. **Set it up and start it**, from the touch screen or a serial terminal:
    - touch screen: the first touch starts the touch calibration (three crosses); then use Menu →
-     Settings: period and submode, CW ID, Start;
+     Settings: period and submode, CW ID, Expected (the expected messages), Start;
    - serial terminal: Enter shows the menu; for example `m30B`, `xCQ GB3MHZ JO02` (an expected
      message), `w1` (CW ID), then `g` to start.
 
@@ -179,7 +179,18 @@ one). At start the firmware picks the fastest SPI clock that reads block 0 the s
 them floating, 25 MHz failed and 18 MHz was used), checks a written block reads back, and makes two
 files the first time: `Q65AUDIO.PCM` (3.6 MB: 4 slots of up to 58 s of 8 kHz s16 audio, readable on
 a PC as raw PCM) and `Q65SPEC.TMP` (512 KB: the decoder's spill store, as on the radio). Other
-files are left alone.
+files are left alone, except `EXPECT.TXT` (below).
+
+The expected messages are kept in `EXPECT.TXT` on the card: a text file of up to 50 messages, one
+a line, with `*` before those in use (up to 3; the decoder tries only those). It can be edited on a
+PC too; lines starting with `#` are notes, and lines that cannot be encoded are skipped (the Pico
+reports how many). The ones in use are also kept in flash, so the receiver still has them without a
+card; the first time a card has no `EXPECT.TXT`, the Pico writes one from them. On the touch screen,
+Menu → Expected shows the list (green: in use): tap a message to use it or stop using it, Up / Down
+to scroll, Add to type a new one on the keyboard (it is used at once if fewer than 3 are), Delete
+then a message to delete it. By serial: `e` lists them numbered, `e+MESSAGE` adds one (not in use),
+`eN` uses or stops using number N, `e-N` deletes number N; `xMESSAGE` uses a message (adding it to
+the list if new) and `x` alone stops using them all (they stay listed).
 
 ```
 powershell -ExecutionPolicy Bypass -File q65rx.ps1 -Port COM28 -Mode 30B -Expect "CQ GB3MHZ JO02"
@@ -280,8 +291,9 @@ Touch (XPT2046, `firmware/src/touch.rs`, the filtering of the board's C++ `Touch
 7 samples, medians, a pressure threshold, 50 ms hold) is read every 30 ms, about 0.2 ms each time,
 at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; the selected buttons
 green): Start / Stop, period 15 / 30 / 60 s, submode A to E, Manual Sync (the clock to 00:00:00 at
-the tap, as `z`), CW ID (as `w1` / `w0`), Flip display, Calibrate touch, and Back. The buttons send
-the serial commands (`g`, `h`, `m30B`, `z`, `w1`, `r`), so the settings are saved the same way; a change during a decode shows
+the tap, as `z`), CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), Expected (the
+expected messages page, above), and Back. The buttons send
+the serial commands (`g`, `h`, `m30B`, `z`, `w1`, `r`, `e…`, `x…`), so the settings are saved the same way; a change during a decode shows
 at once and applies after the decode. The input is not on the screen (GPIO28 unless changed by
 serial).
 

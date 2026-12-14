@@ -26,7 +26,9 @@
 //! Commands (type them and press Enter):
 //!   m30B          mode: period 15 / 30 / 60 and submode A..E (default 30B)
 //!   f600 1800     frequency search range, Hz (default 600 to 1800)
-//!   xCQ GB3MHZ JO02   add an expected message (up to 3); x alone clears them
+//!   xCQ GB3MHZ JO02   use an expected message (up to 3; listed if new); x alone stops using them
+//!   e / e+MSG / eN / e-N   expected messages kept in `EXPECT.TXT` on the card: list, add one (not
+//!                 in use), use / stop using number N, delete number N (also the Expected page)
 //!   g             go: decode every period, now and after every power-up (once the clock is set)
 //!   h             halt, and no auto start
 //!   s / tU T / t  clock: read the timer, sync (UTC U us was timer T us), show the time
@@ -66,7 +68,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::sdcard::spi::AcquireOpts;
-use embedded_sdmmc::{Block, BlockDevice, BlockIdx, Mode as FileMode, RawFile, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager};
+use embedded_sdmmc::{Block, BlockDevice, BlockIdx, Mode as FileMode, RawDirectory, RawFile, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager};
 use hal::fugit::RateExtU32;
 use hal::gpio::{bank0, FunctionSioOutput, FunctionSpi, Pin, PullDown, PullUp};
 use hal::pac::interrupt;
@@ -609,6 +611,7 @@ impl TimeSource for FixedTime {
 
 struct Sd {
     vm: Vm,
+    root: RawDirectory,
     audio: RawFile,
     spec: RawFile,
     card_mb: u32,
@@ -677,6 +680,80 @@ fn map_file(b: &mut Board, vm: &Vm, file: RawFile, bytes: u32) -> Result<Vec<(u3
         }
     }
     Ok(runs)
+}
+
+/// `EXPECT.TXT`: the expected messages, one a line, `*` before those in use; `#` lines are notes.
+/// None if there is no such file; also the number of lines that were not messages.
+fn lib_read(sd: &Sd) -> Result<Option<(Vec<(String, bool)>, usize)>, String> {
+    let f = match sd.vm.open_file_in_dir(sd.root, LIB_FILE, FileMode::ReadOnly) {
+        Ok(f) => f,
+        Err(embedded_sdmmc::Error::NotFound) => return Ok(None),
+        Err(e) => return Err(format!("{:?}", e)),
+    };
+    let mut buf = [0u8; 4096];
+    let mut n = 0;
+    let r = loop {
+        match sd.vm.read(f, &mut buf[n..]) {
+            Ok(0) => break Ok(()),
+            Ok(k) => n += k,
+            Err(embedded_sdmmc::Error::EndOfFile) => break Ok(()),
+            Err(e) => break Err(format!("{:?}", e)),
+        }
+        if n == buf.len() {
+            break Ok(());
+        }
+    };
+    let _ = sd.vm.close_file(f);
+    r?;
+    let mut lib: Vec<(String, bool)> = Vec::new();
+    let mut bad = 0;
+    for l in buf[..n].split(|&c| c == b'\n') {
+        let l = core::str::from_utf8(l).unwrap_or("").trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let (used, m) = match l.strip_prefix('*') {
+            Some(m) => (true, norm_msg(m)),
+            None => (false, norm_msg(l)),
+        };
+        if msg_problem(&m).is_some() || lib.len() >= LIB_MAX {
+            bad += 1;
+        } else if !lib.iter().any(|e| e.0 == m) {
+            let used = used && lib.iter().filter(|e| e.1).count() < 3;
+            lib.push((m, used));
+        }
+    }
+    Ok(Some((lib, bad)))
+}
+
+fn lib_write(sd: &Sd, lib: &[(String, bool)]) -> Result<(), String> {
+    let mut t = String::from("# Q65 receiver: expected messages, one a line; * marks those in use (up to 3)\r\n");
+    for (m, used) in lib {
+        let _ = write!(t, "{}{}\r\n", if *used { "* " } else { "" }, m);
+    }
+    let f = sd.vm.open_file_in_dir(sd.root, LIB_FILE, FileMode::ReadWriteCreateOrTruncate).map_err(|e| format!("{:?}", e))?;
+    let r = sd.vm.write(f, t.as_bytes());
+    let c = sd.vm.close_file(f);
+    r.and(c).map_err(|e| format!("{:?}", e))
+}
+
+/// The decoder's expected messages: those in use.  True if they changed.
+fn lib_apply(st: &mut Settings, lib: &[(String, bool)]) -> bool {
+    let new: Vec<(String, [i32; 63])> =
+        lib.iter().filter(|e| e.1).filter_map(|e| codeword(&e.0).map(|c| (e.0.clone(), c))).take(3).collect();
+    let same = new.len() == st.expect.len() && new.iter().zip(st.expect.iter()).all(|(a, b)| a.0 == b.0);
+    st.expect = new;
+    !same
+}
+
+fn lib_print(b: &mut Board, lib: &[(String, bool)]) {
+    b.print(&format!("-- expected messages ({}; * = in use, up to 3):", LIB_FILE));
+    if lib.is_empty() {
+        b.print("   none (e+MESSAGE adds one)");
+    }
+    for (i, (m, used)) in lib.iter().enumerate() {
+        b.print(&format!("  {:>2} {} {}", i + 1, if *used { "*" } else { " " }, m));
+    }
 }
 
 /// What the main code knows about the queue's captures and the card.
@@ -1054,7 +1131,7 @@ fn sd_start(b: &mut Board, card: Card, peri_hz: u32) -> Result<(), String> {
     let pieces = format!("files in {} + {} pieces on the card", audio_runs.len(), spec_runs.len());
     b.print(&format!("   {} (mapped in {:.1} s)", pieces, (timer_us() - t0) as f32 / 1e6));
     let card_mb = (bytes / 1_000_000) as u32;
-    unsafe { *addr_of_mut!(SD) = Some(Sd { vm, audio, spec, card_mb, audio_runs, spec_runs, pieces }) };
+    unsafe { *addr_of_mut!(SD) = Some(Sd { vm, root, audio, spec, card_mb, audio_runs, spec_runs, pieces }) };
     Ok(())
 }
 
@@ -1076,6 +1153,9 @@ const CW_MAGIC: u32 = 0x4957_4351; // "QCWI"
 /// Save a newly measured clock rate when it differs from the kept one by more than this, ppm.
 const PPM_SAVE_STEP: f32 = 1.0;
 const MSG_MAX: usize = 39;
+/// Most expected messages kept in `EXPECT.TXT` (up to 3 of them in use).
+const LIB_MAX: usize = 50;
+const LIB_FILE: &str = "EXPECT.TXT";
 
 /// Boot ROM flash functions, looked up before they are needed (the lookup code is in flash).
 #[derive(Clone, Copy)]
@@ -1319,6 +1399,10 @@ enum Page {
     Settings,
     /// Calibration: waiting for the tap on target n.
     Cal(usize),
+    /// The expected messages kept in `EXPECT.TXT`.
+    Expect,
+    /// The keyboard, for a new expected message.
+    Keys,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1333,13 +1417,24 @@ enum Act {
     Calibrate,
     Zero,
     Cw,
+    Expect,
+    /// Row n of the expected messages shown.
+    Row(u8),
+    Up,
+    Down,
+    Add,
+    Delete,
+    Key(u8),
+    Bksp,
+    Cancel,
+    Ok,
 }
 
 /// x, y, w, h, label, action
 type Btn = (i32, i32, i32, i32, &'static str, Act);
 
 const MAIN_BTNS: [Btn; 1] = [(376, 0, 104, 44, "Menu", Act::Menu)];
-const SET_BTNS: [Btn; 15] = [
+const SET_BTNS: [Btn; 16] = [
     (376, 0, 104, 44, "Back", Act::Back),
     (10, 56, 150, 48, "Start", Act::Start),
     (170, 56, 150, 48, "Stop", Act::Stop),
@@ -1352,10 +1447,57 @@ const SET_BTNS: [Btn; 15] = [
     (270, 176, 60, 48, "C", Act::Sub(2)),
     (340, 176, 60, 48, "D", Act::Sub(3)),
     (410, 176, 60, 48, "E", Act::Sub(4)),
-    (10, 252, 110, 56, "CW ID", Act::Cw),
-    (130, 252, 160, 56, "Flip display", Act::Flip),
-    (300, 252, 170, 56, "Calibrate touch", Act::Calibrate),
+    (10, 252, 90, 56, "CW ID", Act::Cw),
+    (110, 252, 80, 56, "Flip", Act::Flip),
+    (200, 252, 120, 56, "Calibrate", Act::Calibrate),
+    (330, 252, 140, 56, "Expected", Act::Expect),
 ];
+const EXP_BTNS: [Btn; 5] = [
+    (376, 0, 104, 44, "Back", Act::Back),
+    (400, 52, 70, 84, "Up", Act::Up),
+    (400, 184, 70, 84, "Down", Act::Down),
+    (10, 276, 120, 40, "Add", Act::Add),
+    (140, 276, 120, 40, "Delete", Act::Delete),
+];
+/// Expected messages shown at once, and how far Up / Down move.
+const EXP_ROWS: usize = 5;
+const EXP_STEP: usize = 4;
+const EXP_ROW_Y: i32 = 52;
+const EXP_ROW_PITCH: i32 = 44;
+/// Delete mode: the message rows turn red.
+const BTN_DEL: Rgb565 = Rgb565::new(22, 0, 0);
+/// Keyboard rows: keys, and the row's indent in pixels.
+const KEY_ROWS: [(&str, i32); 4] = [("1234567890", 0), ("QWERTYUIOP", 0), ("ASDFGHJKL/", 0), ("ZXCVBNM-+", 24)];
+
+fn key_btns() -> Vec<Btn> {
+    let mut v = Vec::new();
+    for (r, &(keys, indent)) in KEY_ROWS.iter().enumerate() {
+        for i in 0..keys.len() {
+            v.push((2 + indent + i as i32 * 48, 52 + r as i32 * 52, 44, 46, &keys[i..i + 1], Act::Key(keys.as_bytes()[i])));
+        }
+    }
+    v.push((2, 260, 190, 50, "Space", Act::Key(b' ')));
+    v.push((200, 260, 86, 50, "Del", Act::Bksp));
+    v.push((294, 260, 90, 50, "Cancel", Act::Cancel));
+    v.push((392, 260, 86, 50, "OK", Act::Ok));
+    v
+}
+
+/// A typed message as kept: upper case, single spaces.
+fn norm_msg(m: &str) -> String {
+    m.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase()
+}
+
+/// Why a message cannot be an expected one, if it cannot.
+fn msg_problem(m: &str) -> Option<&'static str> {
+    if m.len() > MSG_MAX {
+        Some("too long")
+    } else if codeword(m).is_none() {
+        Some("cannot be encoded")
+    } else {
+        None
+    }
+}
 
 struct Screen {
     lcd: Lcd,
@@ -1373,6 +1515,16 @@ struct Screen {
     cmds: Vec<String>,
     /// Oldest first: the newest is drawn at the bottom and the list scrolls up when full.
     list: Vec<(String, Rgb565)>,
+    /// The expected messages (in use or not), as the main code last gave them, plus taps since.
+    lib: Vec<(String, bool)>,
+    /// First expected message shown.
+    lib_top: usize,
+    /// Delete mode: the next tap on a message deletes it.
+    deleting: bool,
+    /// The new message being typed.
+    entry: String,
+    /// A line for the expected messages page or the keyboard (empty: the usual one).
+    note: String,
     /// What rows 0 and 1 show now (redrawn only when it changes).
     shown: [(String, Rgb565); 2],
     /// Timer second of the last update.
@@ -1401,6 +1553,11 @@ impl Screen {
             last_poll: 0,
             cmds: Vec::new(),
             list: Vec::new(),
+            lib: Vec::new(),
+            lib_top: 0,
+            deleting: false,
+            entry: String::new(),
+            note: String::new(),
             shown: [(String::new(), Rgb565::BLACK), (String::new(), Rgb565::BLACK)],
             last_s: u64::MAX,
             mode: String::new(),
@@ -1444,7 +1601,11 @@ impl Screen {
         if w == 0 {
             return;
         }
-        let bg = if on { BTN_ON } else { BTN };
+        self.button_at(x, y, w, h, label, if on { BTN_ON } else { BTN }, false);
+    }
+
+    /// A button: rounded, white edged, the label centred (or at the left).
+    fn button_at(&mut self, x: i32, y: i32, w: i32, h: i32, label: &str, bg: Rgb565, left: bool) {
         let style = PrimitiveStyleBuilder::new()
             .fill_color(bg)
             .stroke_color(Rgb565::WHITE)
@@ -1453,8 +1614,25 @@ impl Screen {
             .build();
         let r = Rectangle::new(Point::new(x + 2, y + 2), Size::new(w as u32 - 4, h as u32 - 4));
         let _ = RoundedRectangle::with_equal_corners(r, Size::new(BTN_RADIUS, BTN_RADIUS)).into_styled(style).draw(&mut self.lcd);
-        let n = label.len();
-        self.text_at(x + (w - n as i32 * 10) / 2, y + (h - 20) / 2, label, Rgb565::WHITE, bg, n);
+        let n = label.len().min((w as usize - 12) / 10);
+        let tx = if left { x + 12 } else { x + (w - n as i32 * 10) / 2 };
+        self.text_at(tx, y + (h - 20) / 2, label, Rgb565::WHITE, bg, n);
+    }
+
+    fn lib_in_use(&self) -> usize {
+        self.lib.iter().filter(|e| e.1).count()
+    }
+
+    /// The typed message line of the keyboard (or a note in red there).
+    fn draw_entry(&mut self) {
+        if self.note.is_empty() {
+            let skip = (self.entry.len() + 1).saturating_sub(36);
+            let t = format!("{}_", &self.entry[skip..]);
+            self.text_at(6, 12, &t, FG, Rgb565::WHITE, 36);
+        } else {
+            let t = self.note.clone();
+            self.text_at(6, 12, &t, Rgb565::RED, Rgb565::WHITE, 36);
+        }
     }
 
     fn period(&self) -> u32 {
@@ -1498,6 +1676,35 @@ impl Screen {
                     };
                     self.button(b, on);
                 }
+            }
+            Page::Expect => {
+                self.text_at(10, 12, "Expected messages", FG, BG, 17);
+                for b in EXP_BTNS.iter() {
+                    let on = b.5 == Act::Delete && self.deleting;
+                    self.button(b, on);
+                }
+                for i in 0..EXP_ROWS {
+                    let Some((m, used)) = self.lib.get(self.lib_top + i).cloned() else { break };
+                    let bg = if self.deleting { BTN_DEL } else if used { BTN_ON } else { BTN };
+                    self.button_at(10, EXP_ROW_Y + i as i32 * EXP_ROW_PITCH, 380, 40, &m, bg, true);
+                }
+                if self.lib.is_empty() {
+                    self.text_at(30, 140, "None yet: tap Add to type one", FG, BG, 29);
+                }
+                let note = if !self.note.is_empty() {
+                    self.note.clone()
+                } else if self.deleting {
+                    String::from("Tap one to delete it")
+                } else {
+                    format!("{} of 3 in use", self.lib_in_use())
+                };
+                self.text_at(270, 286, &note, FG, BG, 20);
+            }
+            Page::Keys => {
+                for b in key_btns().iter() {
+                    self.button(b, false);
+                }
+                self.draw_entry();
             }
             Page::Cal(n) => {
                 let (tx, ty) = CAL_POINTS[n];
@@ -1571,13 +1778,93 @@ impl Screen {
             return;
         };
         let (x, y) = cal.map(raw, self.rot, self.lcd.width() as i32, self.lcd.height() as i32);
-        let btns: &[Btn] = if self.page == Page::Main { &MAIN_BTNS } else { &SET_BTNS };
+        let mut btns: Vec<Btn> = match self.page {
+            Page::Main => MAIN_BTNS.to_vec(),
+            Page::Settings => SET_BTNS.to_vec(),
+            Page::Expect => EXP_BTNS.to_vec(),
+            Page::Keys => key_btns(),
+            Page::Cal(_) => Vec::new(),
+        };
+        if self.page == Page::Expect {
+            for i in 0..EXP_ROWS.min(self.lib.len().saturating_sub(self.lib_top)) {
+                btns.push((10, EXP_ROW_Y + i as i32 * EXP_ROW_PITCH, 380, 40, "", Act::Row(i as u8)));
+            }
+        }
         let Some(act) = btns.iter().find(|b| x >= b.0 && x < b.0 + b.2 && y >= b.1 && y < b.1 + b.3).map(|b| b.5) else {
             return;
         };
+        self.note.clear();
         match act {
             Act::Menu => self.page = Page::Settings,
-            Act::Back => self.page = Page::Main,
+            Act::Back => {
+                self.deleting = false;
+                self.page = if self.page == Page::Expect { Page::Settings } else { Page::Main };
+            }
+            Act::Expect => {
+                self.lib_top = 0;
+                self.page = Page::Expect;
+            }
+            Act::Row(i) => {
+                let n = self.lib_top + i as usize;
+                if self.deleting {
+                    self.cmds.push(format!("e-{}", n + 1));
+                    self.lib.remove(n);
+                    self.deleting = false;
+                    self.lib_top = self.lib_top.min(self.lib.len().saturating_sub(EXP_ROWS));
+                } else if !self.lib[n].1 && self.lib_in_use() >= 3 {
+                    self.note = String::from("3 in use already");
+                } else {
+                    self.cmds.push(format!("e{}", n + 1));
+                    self.lib[n].1 = !self.lib[n].1;
+                }
+            }
+            Act::Up => self.lib_top = self.lib_top.saturating_sub(EXP_STEP),
+            Act::Down => self.lib_top = (self.lib_top + EXP_STEP).min(self.lib.len().saturating_sub(EXP_ROWS)),
+            Act::Delete => self.deleting = !self.deleting,
+            Act::Add => {
+                self.deleting = false;
+                if self.lib.len() >= LIB_MAX {
+                    self.note = String::from("The list is full");
+                } else {
+                    self.entry.clear();
+                    self.page = Page::Keys;
+                }
+            }
+            Act::Key(c) => {
+                // only the typed line changes: no page redraw
+                if self.entry.len() < MSG_MAX && !(c == b' ' && (self.entry.is_empty() || self.entry.ends_with(' '))) {
+                    self.entry.push(c as char);
+                }
+                self.draw_entry();
+                return;
+            }
+            Act::Bksp => {
+                self.entry.pop();
+                self.draw_entry();
+                return;
+            }
+            Act::Cancel => self.page = Page::Expect,
+            Act::Ok => {
+                let m = norm_msg(&self.entry);
+                if m.is_empty() {
+                    self.page = Page::Expect;
+                } else if self.lib.iter().any(|e| e.0 == m) {
+                    self.note = String::from("Already in the list");
+                } else if let Some(p) = msg_problem(&m) {
+                    self.note = format!("That message {}", p);
+                } else {
+                    // in use at once if there is room
+                    let used = self.lib_in_use() < 3;
+                    self.cmds.push(format!("{}{}", if used { "x" } else { "e+" }, m));
+                    self.lib.push((m, used));
+                    self.lib_top = self.lib.len().saturating_sub(EXP_ROWS);
+                    self.page = Page::Expect;
+                }
+                if !self.note.is_empty() {
+                    self.draw_entry();
+                    return;
+                }
+            }
             Act::Start => {
                 self.cmds.push(String::from("g"));
                 self.running = true;
@@ -1816,7 +2103,8 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print(&format!("  SD card: {}", sd_msg));
     b.print(&gps_status(timer_us()));
     b.print("  m30B  mode (period 15/30/60, submode A-E)     f600 1800  search range, Hz");
-    b.print("  xCQ GB3MHZ JO02  add an expected message (x alone clears)");
+    b.print("  xCQ GB3MHZ JO02  use an expected message, up to 3 (x alone stops using them)");
+    b.print("  e  list the expected messages in EXPECT.TXT    e+MSG add one    eN use / stop using N    e-N delete N");
     b.print("  g     go: decode every period, now and from every power-up once the clock is set");
     b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
     b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
@@ -2170,6 +2458,9 @@ fn main() -> ! {
     b.screen.cw = st.cw;
     b.screen.rot = st.rot;
     b.screen.cal = st.cal;
+    // the expected messages: those in flash until EXPECT.TXT is read
+    let mut lib: Vec<(String, bool)> = st.expect.iter().map(|e| (e.0.clone(), true)).collect();
+    b.screen.lib = lib.clone();
     b.screen.redraw();
     let mut running = false;
     let mut said_waiting = false;
@@ -2200,6 +2491,30 @@ fn main() -> ! {
             };
             b.print(&format!("-- SD card: {}", sd_msg));
             b.print(if from_flash { "-- settings from flash" } else { "-- default settings (none in flash yet)" });
+            if let Some(s) = sd() {
+                match lib_read(s) {
+                    Ok(Some((l, bad))) => {
+                        lib = l;
+                        let n = lib.iter().filter(|e| e.1).count();
+                        b.print(&format!("-- {}: {} expected messages, {} in use", LIB_FILE, lib.len(), n));
+                        if bad > 0 {
+                            b.print(&format!("!! {}: {} lines skipped (too long, cannot be encoded, or over {})", LIB_FILE, bad, LIB_MAX));
+                        }
+                        if lib_apply(&mut st, &lib) && st.save() {
+                            b.print("-- settings saved in flash");
+                        }
+                    }
+                    Ok(None) => match lib_write(s, &lib) {
+                        Ok(()) => b.print(&format!("-- {} made, with the expected messages from flash", LIB_FILE)),
+                        Err(e) => b.print(&format!("!! {} not written: {}", LIB_FILE, e)),
+                    },
+                    Err(e) => b.print(&format!("!! {} not read: {}", LIB_FILE, e)),
+                }
+                b.screen.lib = lib.clone();
+                if b.screen.page == Page::Expect {
+                    b.screen.dirty = true;
+                }
+            }
         }
 
         // ---- keep a newly measured clock rate for the next power-up ----
@@ -2423,6 +2738,7 @@ fn main() -> ! {
                 continue;
             }
             let mut changed = false;
+            let mut lib_changed = false;
             if cmd == "g" {
                 st.auto = true;
                 changed = true;
@@ -2482,25 +2798,69 @@ fn main() -> ! {
                     b.print("?? f<low Hz> <high Hz>, e.g. f600 1800");
                 }
             } else if let Some(x) = cmd.strip_prefix('x') {
-                let msg = x.trim().to_ascii_uppercase();
+                let msg = norm_msg(x);
+                let in_use = lib.iter().filter(|e| e.1).count();
                 if msg.is_empty() {
-                    st.expect.clear();
-                    changed = true;
-                    b.print("-- no expected messages");
-                } else if msg.len() > MSG_MAX {
-                    b.print("?? message too long");
-                } else if st.expect.iter().any(|e| e.0 == msg) {
-                    b.print(&format!("-- expect {} (already)", msg));
-                } else if st.expect.len() >= 3 {
-                    b.print("?? three expected messages already (x alone clears them)");
+                    lib.iter_mut().for_each(|e| e.1 = false);
+                    lib_changed = true;
+                    b.print("-- no expected messages in use (still listed: e shows them)");
+                } else if let Some(p) = msg_problem(&msg) {
+                    b.print(&format!("?? {} {}", msg, p));
                 } else {
-                    match codeword(&msg) {
-                        Some(cw) => {
+                    match lib.iter().position(|e| e.0 == msg) {
+                        Some(i) if lib[i].1 => b.print(&format!("-- expect {} (already)", msg)),
+                        _ if in_use >= 3 => b.print("?? three expected messages in use already (x alone stops using them)"),
+                        Some(i) => {
+                            lib[i].1 = true;
+                            lib_changed = true;
                             b.print(&format!("-- expect {}", msg));
-                            st.expect.push((msg, cw));
-                            changed = true;
                         }
-                        None => b.print(&format!("?? cannot encode {}", msg)),
+                        None if lib.len() >= LIB_MAX => b.print(&format!("?? {} messages listed already (e-N deletes one)", LIB_MAX)),
+                        None => {
+                            lib.push((msg.clone(), true));
+                            lib_changed = true;
+                            b.print(&format!("-- expect {}", msg));
+                        }
+                    }
+                }
+            } else if let Some(a) = cmd.strip_prefix('e') {
+                let a = a.trim();
+                let num = |t: &str| t.trim().parse::<usize>().ok().filter(|&n| n >= 1 && n <= lib.len()).map(|n| n - 1);
+                if a.is_empty() {
+                    lib_print(&mut b, &lib);
+                } else if let Some(m) = a.strip_prefix('+') {
+                    let msg = norm_msg(m);
+                    if let Some(p) = msg_problem(&msg).or(msg.is_empty().then_some("is empty")) {
+                        b.print(&format!("?? {} {}", msg, p));
+                    } else if lib.iter().any(|e| e.0 == msg) {
+                        b.print(&format!("-- {} is listed already", msg));
+                    } else if lib.len() >= LIB_MAX {
+                        b.print(&format!("?? {} messages listed already (e-N deletes one)", LIB_MAX));
+                    } else {
+                        lib.push((msg.clone(), false));
+                        lib_changed = true;
+                        b.print(&format!("-- listed {} (not in use: e{} uses it)", msg, lib.len()));
+                    }
+                } else if let Some(t) = a.strip_prefix('-') {
+                    match num(t) {
+                        Some(i) => {
+                            let (m, _) = lib.remove(i);
+                            lib_changed = true;
+                            b.print(&format!("-- deleted {}", m));
+                        }
+                        None => b.print("?? e-N deletes message N of the list (e shows it)"),
+                    }
+                } else {
+                    match num(a) {
+                        Some(i) if !lib[i].1 && lib.iter().filter(|e| e.1).count() >= 3 => {
+                            b.print("?? three expected messages in use already (eN on one of them stops using it)")
+                        }
+                        Some(i) => {
+                            lib[i].1 = !lib[i].1;
+                            lib_changed = true;
+                            b.print(&format!("-- {} {}", if lib[i].1 { "expect" } else { "not using" }, lib[i].0));
+                        }
+                        None => b.print("?? e (list), e+MESSAGE (add), eN (use / stop using N), e-N (delete N)"),
                     }
                 }
             } else if let Some(a) = cmd.strip_prefix("cal ") {
@@ -2548,6 +2908,24 @@ fn main() -> ! {
             } else {
                 b.print(&format!("?? {}", cmd));
                 menu(&mut b, &st, &sd_msg);
+            }
+            if lib_changed {
+                changed |= lib_apply(&mut st, &lib);
+                if let Some(s) = sd() {
+                    if let Err(e) = lib_write(s, &lib) {
+                        b.print(&format!("!! {} not written: {}", LIB_FILE, e));
+                    }
+                } else {
+                    b.print(&format!("!! no SD card: the list is not kept in {} (those in use are kept in flash)", LIB_FILE));
+                }
+                // (the screen has made the change itself when it came from a tap)
+                if b.screen.lib != lib {
+                    b.screen.lib = lib.clone();
+                    if b.screen.page == Page::Expect {
+                        b.screen.lib_top = b.screen.lib_top.min(lib.len().saturating_sub(EXP_ROWS));
+                        b.screen.dirty = true;
+                    }
+                }
             }
             if changed {
                 b.screen.mode = st.mode();
