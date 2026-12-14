@@ -192,6 +192,14 @@ then a message to delete it. By serial: `e` lists them numbered, `e+MESSAGE` add
 `eN` uses or stops using number N, `e-N` deletes number N; `xMESSAGE` uses a message (adding it to
 the list if new) and `x` alone stops using them all (they stay listed).
 
+An AP message is a standard message of two or three words: `FIRST SECOND [THIRD]`. The first is `CQ`
+(also `CQ DX`, `CQ POTA` — 1 to 4 letters — or `CQ 123`), `QRZ`, `DE` or a callsign; the second a
+callsign; the third, if any, a 4-character locator (`JO02`), a report (`-15`, `+05`, `R-08`), `RRR`,
+`RR73` or `73`. Callsigns are standard ones of up to 6 characters with the digit 2nd or 3rd and only
+letters after it (`G4ABC`, `GB3MHZ`, `2E0ABC`); `/P` and prefixed calls, 6-character locators and
+free text cannot be used. `hostcheck msg "CQ DX G4ABC IO91" …` checks messages on the PC (with no
+messages it runs its own test list).
+
 ```
 powershell -ExecutionPolicy Bypass -File q65rx.ps1 -Port COM28 -Mode 30B -Expect "CQ GB3MHZ JO02"
 ```

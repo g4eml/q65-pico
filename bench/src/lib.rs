@@ -261,13 +261,34 @@ mod heapless_line {
     }
 }
 
+/// `DX`, `NA`, `POTA` (1-4 letters) or `001`..`999` after a `CQ`.
+fn is_cq_suffix(s: &str) -> bool {
+    let b = s.as_bytes();
+    (!b.is_empty() && b.len() <= 3 && b.iter().all(u8::is_ascii_digit))
+        || (!b.is_empty() && b.len() <= 4 && b.iter().all(u8::is_ascii_uppercase))
+}
+
+/// The 77 bits of a standard message: `FIRST SECOND [THIRD]`, the first `CQ` (also `CQ DX`,
+/// `CQ 123`), `QRZ`, `DE` or a standard callsign, the second a standard callsign, the third a
+/// 4-character locator, a report (`-15`, `R+05`), `RRR`, `RR73` or `73`.  None for anything else,
+/// also for extra words.
+pub fn pack_msg(msg: &str) -> Option<[u8; 77]> {
+    let w: Vec<&str> = msg.split_whitespace().collect();
+    let (first, rest) = match w.as_slice() {
+        ["CQ", sfx, rest @ ..] if rest.len() >= 1 && is_cq_suffix(sfx) => (format!("CQ {}", sfx), rest),
+        [first, rest @ ..] => (String::from(*first), rest),
+        [] => return None,
+    };
+    match rest {
+        [second] => mc::msg::wsjt77::pack77(&first, second, ""),
+        [second, third] => mc::msg::wsjt77::pack77(&first, second, third),
+        _ => None,
+    }
+}
+
 /// The 63-symbol codeword of a message, as the radio app builds it for an `expect=` line.
 pub fn codeword(msg: &str) -> Option<[i32; 63]> {
-    let w: Vec<&str> = msg.split_whitespace().collect();
-    if w.len() < 2 {
-        return None;
-    }
-    let bits = mc::msg::wsjt77::pack77(w[0], w[1], w.get(2).copied().unwrap_or(""))?;
+    let bits = pack_msg(msg)?;
     let info = mc::msg::q65::pack77_to_symbols(&bits);
     let mut codec = mc::fec::qra::Q65Codec::new(&mc::fec::qra15_65_64::QRA15_65_64_IRR_E23);
     let mut cw = [0i32; 63];
@@ -464,4 +485,9 @@ pub fn decode_rx<P: Platform, S: SampleSource, T: SpectraStore>(p: &mut P, src: 
     };
     let ms = ((p.now_us() - t0) / 1000) as u32;
     RxResult { template: decoded.as_ref().is_some_and(|d| d.llh > 0.0), decoded, ms }
+}
+
+/// The text of a message's 77 bits (for checking `pack_msg`).
+pub fn unpack_msg(bits: &[u8; 77]) -> Option<String> {
+    mc::msg::wsjt77::unpack77(bits)
 }

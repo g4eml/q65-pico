@@ -44,7 +44,64 @@ fn main() {
         Some("rx") => rx_files(&args[2..]),
         Some("gps") => gps_test(),
         Some("cw") => cw_files(&args[2..]),
+        Some("msg") => msg_test(&args[2..]),
         _ => bench(args.iter().any(|a| a == "-v")),
+    }
+}
+
+/// Which messages can be AP messages: each is packed and unpacked again.  With no arguments, a
+/// fixed list with the expected outcome of each.
+fn msg_test(msgs: &[String]) {
+    let show = |m: &str| match q65bench::pack_msg(m) {
+        Some(bits) => {
+            let back = q65bench::unpack_msg(&bits).unwrap_or_else(|| String::from("?"));
+            println!("ok      {:<28} -> {}", m, back);
+            true
+        }
+        None => {
+            println!("CANNOT  {}", m);
+            false
+        }
+    };
+    if !msgs.is_empty() {
+        for m in msgs {
+            show(m);
+        }
+        return;
+    }
+    let cases: &[(&str, bool)] = &[
+        ("CQ GB3MHZ JO02", true),
+        ("CQ G4ABC", true),
+        ("G4ABC GB3MHZ -12", true),
+        ("GB3MHZ G4ABC R-08", true),
+        ("G4ABC GB3MHZ RR73", true),
+        ("G4ABC GB3MHZ 73", true),
+        ("QRZ G4ABC", true),
+        ("DE G4ABC IO91", true),
+        ("CQ DX G4ABC IO91", true),
+        ("CQ POTA G4ABC", true),
+        ("CQ 123 G4ABC IO91", true),
+        ("CQ DX G4ABC", true),
+        ("G4ABC GB3MHZ -12 HELLO", false),
+        ("CQ DX G4ABC IO91 X", false),
+        ("CQ G4ABC IO91 RR73", false),
+        ("CQ", false),
+        ("G4ABC/P GB3MHZ", false),
+        ("CQ G4ABC JO02AB", false),
+        ("CQ DXXXX G4ABC", false),
+        ("CQ 1234 G4ABC", false),
+        ("TNX 73 GL", false),
+    ];
+    let mut bad = 0;
+    for &(m, want) in cases {
+        if show(m) != want {
+            println!("   ^^ expected {}", if want { "ok" } else { "CANNOT" });
+            bad += 1;
+        }
+    }
+    println!("{}", if bad == 0 { "all ok" } else { "FAILED" });
+    if bad > 0 {
+        std::process::exit(1);
     }
 }
 
