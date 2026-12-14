@@ -79,6 +79,7 @@ use q65bench::{SampleSource, SpectraStore};
 use embedded_graphics::mono_font::{ascii::FONT_10X20, MonoTextStyleBuilder};
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use embedded_graphics::prelude::*;
+use embedded_graphics::primitives::{PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment};
 use embedded_graphics::text::{Baseline, Text};
 use lcd::Lcd;
 use touch::{Cal, Touch, CAL_POINTS};
@@ -1304,6 +1305,9 @@ const BG: Rgb565 = Rgb565::CYAN;
 const FG: Rgb565 = Rgb565::new(0, 0, 16);
 const BTN: Rgb565 = FG;
 const BTN_ON: Rgb565 = Rgb565::new(0, 40, 0);
+/// Buttons: corner radius and white outline width, in pixels.
+const BTN_RADIUS: u32 = 10;
+const BTN_EDGE: u32 = 2;
 const BAR_Y: u16 = 47;
 const BAR_H: u16 = 6;
 /// Touch polling interval.
@@ -1441,7 +1445,14 @@ impl Screen {
             return;
         }
         let bg = if on { BTN_ON } else { BTN };
-        self.lcd.fill_rect(x as u16 + 2, y as u16 + 2, w as u16 - 4, h as u16 - 4, bg);
+        let style = PrimitiveStyleBuilder::new()
+            .fill_color(bg)
+            .stroke_color(Rgb565::WHITE)
+            .stroke_width(BTN_EDGE)
+            .stroke_alignment(StrokeAlignment::Inside)
+            .build();
+        let r = Rectangle::new(Point::new(x + 2, y + 2), Size::new(w as u32 - 4, h as u32 - 4));
+        let _ = RoundedRectangle::with_equal_corners(r, Size::new(BTN_RADIUS, BTN_RADIUS)).into_styled(style).draw(&mut self.lcd);
         let n = label.len();
         self.text_at(x + (w - n as i32 * 10) / 2, y + (h - 20) / 2, label, Rgb565::WHITE, bg, n);
     }
