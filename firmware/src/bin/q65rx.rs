@@ -6,7 +6,7 @@
 //! 8 kHz 16-bit in a 2 ms timer interrupt (`q65bench::dsp`).  At each UTC period boundary the
 //! interrupt starts putting `period - 2` s of audio into a RAM queue; the main code moves the queue
 //! to a slot of `Q65AUDIO.PCM` on the SD card, and decodes each finished slot (`q65bench::decode_rx`,
-//! blind then the tone-rank match of the `expect` messages) while the next period is queued and
+//! blind then the tone-rank match of the AP messages) while the next period is queued and
 //! written.  The decoder's spill store is `Q65SPEC.TMP` on the card, as on the radio.  Only the main
 //! code touches the card: it empties the queue between decoder steps and whenever the decoder calls
 //! back (every few ms, except during a belief-propagation run of about 1.9 s, which the 10 s queue
@@ -18,7 +18,7 @@
 //! Time comes from a GPS (NMEA + PPS) or the USB serial port: the same `s` / `t` sync as the
 //! capture firmware (tools/q65time.ps1, tools/q65rx.ps1).
 //!
-//! Settings (mode, search range, expected messages, input, auto start, clock rate) are kept in the
+//! Settings (mode, search range, AP messages, input, auto start, clock rate) are kept in the
 //! second-last 4 KiB sector of flash: after `g` the receiver starts by itself at every power-up, as
 //! soon as the SD card is ready and it has the time (from a GPS or the PC).  Changes apply from the
 //! next period and are saved at once.
@@ -26,9 +26,9 @@
 //! Commands (type them and press Enter):
 //!   m30B          mode: period 15 / 30 / 60 and submode A..E (default 30B)
 //!   f600 1800     frequency search range, Hz (default 600 to 1800)
-//!   xCQ GB3MHZ JO02   use an expected message (up to 3; listed if new); x alone stops using them
-//!   e / e+MSG / eN / e-N   expected messages kept in `EXPECT.TXT` on the card: list, add one (not
-//!                 in use), use / stop using number N, delete number N (also the Expected page)
+//!   xCQ GB3MHZ JO02   use an AP message (up to 3; listed if new); x alone stops using them
+//!   e / e+MSG / eN / e-N   AP (a priori) messages kept in `EXPECT.TXT` on the card: list, add one (not
+//!                 in use), use / stop using number N, delete number N (also the AP messages page)
 //!   g             go: decode every period, now and after every power-up (once the clock is set)
 //!   h             halt, and no auto start
 //!   s / tU T / t  clock: read the timer, sync (UTC U us was timer T us), show the time
@@ -682,7 +682,7 @@ fn map_file(b: &mut Board, vm: &Vm, file: RawFile, bytes: u32) -> Result<Vec<(u3
     Ok(runs)
 }
 
-/// `EXPECT.TXT`: the expected messages, one a line, `*` before those in use; `#` lines are notes.
+/// `EXPECT.TXT`: the AP messages, one a line, `*` before those in use; `#` lines are notes.
 /// None if there is no such file; also the number of lines that were not messages.
 fn lib_read(sd: &Sd) -> Result<Option<(Vec<(String, bool)>, usize)>, String> {
     let f = match sd.vm.open_file_in_dir(sd.root, LIB_FILE, FileMode::ReadOnly) {
@@ -727,7 +727,7 @@ fn lib_read(sd: &Sd) -> Result<Option<(Vec<(String, bool)>, usize)>, String> {
 }
 
 fn lib_write(sd: &Sd, lib: &[(String, bool)]) -> Result<(), String> {
-    let mut t = String::from("# Q65 receiver: expected messages, one a line; * marks those in use (up to 3)\r\n");
+    let mut t = String::from("# Q65 receiver: AP (a priori) messages, one a line; * marks those in use (up to 3)\r\n");
     for (m, used) in lib {
         let _ = write!(t, "{}{}\r\n", if *used { "* " } else { "" }, m);
     }
@@ -737,7 +737,7 @@ fn lib_write(sd: &Sd, lib: &[(String, bool)]) -> Result<(), String> {
     r.and(c).map_err(|e| format!("{:?}", e))
 }
 
-/// The decoder's expected messages: those in use.  True if they changed.
+/// The decoder's AP messages: those in use.  True if they changed.
 fn lib_apply(st: &mut Settings, lib: &[(String, bool)]) -> bool {
     let new: Vec<(String, [i32; 63])> =
         lib.iter().filter(|e| e.1).filter_map(|e| codeword(&e.0).map(|c| (e.0.clone(), c))).take(3).collect();
@@ -747,7 +747,7 @@ fn lib_apply(st: &mut Settings, lib: &[(String, bool)]) -> bool {
 }
 
 fn lib_print(b: &mut Board, lib: &[(String, bool)]) {
-    b.print(&format!("-- expected messages ({}; * = in use, up to 3):", LIB_FILE));
+    b.print(&format!("-- AP messages ({}; * = in use, up to 3):", LIB_FILE));
     if lib.is_empty() {
         b.print("   none (e+MESSAGE adds one)");
     }
@@ -1153,7 +1153,7 @@ const CW_MAGIC: u32 = 0x4957_4351; // "QCWI"
 /// Save a newly measured clock rate when it differs from the kept one by more than this, ppm.
 const PPM_SAVE_STEP: f32 = 1.0;
 const MSG_MAX: usize = 39;
-/// Most expected messages kept in `EXPECT.TXT` (up to 3 of them in use).
+/// Most AP messages kept in `EXPECT.TXT` (up to 3 of them in use).
 const LIB_MAX: usize = 50;
 const LIB_FILE: &str = "EXPECT.TXT";
 
@@ -1399,9 +1399,9 @@ enum Page {
     Settings,
     /// Calibration: waiting for the tap on target n.
     Cal(usize),
-    /// The expected messages kept in `EXPECT.TXT`.
+    /// The AP messages kept in `EXPECT.TXT`.
     Expect,
-    /// The keyboard, for a new expected message.
+    /// The keyboard, for a new AP message.
     Keys,
 }
 
@@ -1418,7 +1418,7 @@ enum Act {
     Zero,
     Cw,
     Expect,
-    /// Row n of the expected messages shown.
+    /// Row n of the AP messages shown.
     Row(u8),
     Up,
     Down,
@@ -1450,7 +1450,7 @@ const SET_BTNS: [Btn; 16] = [
     (10, 252, 90, 56, "CW ID", Act::Cw),
     (110, 252, 80, 56, "Flip", Act::Flip),
     (200, 252, 120, 56, "Calibrate", Act::Calibrate),
-    (330, 252, 140, 56, "Expected", Act::Expect),
+    (330, 252, 140, 56, "AP messages", Act::Expect),
 ];
 const EXP_BTNS: [Btn; 5] = [
     (376, 0, 104, 44, "Back", Act::Back),
@@ -1459,7 +1459,7 @@ const EXP_BTNS: [Btn; 5] = [
     (10, 276, 120, 40, "Add", Act::Add),
     (140, 276, 120, 40, "Delete", Act::Delete),
 ];
-/// Expected messages shown at once, and how far Up / Down move.
+/// AP messages shown at once, and how far Up / Down move.
 const EXP_ROWS: usize = 5;
 const EXP_STEP: usize = 4;
 const EXP_ROW_Y: i32 = 52;
@@ -1488,7 +1488,7 @@ fn norm_msg(m: &str) -> String {
     m.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase()
 }
 
-/// Why a message cannot be an expected one, if it cannot.
+/// Why a message cannot be an AP one, if it cannot.
 fn msg_problem(m: &str) -> Option<&'static str> {
     if m.len() > MSG_MAX {
         Some("too long")
@@ -1515,15 +1515,15 @@ struct Screen {
     cmds: Vec<String>,
     /// Oldest first: the newest is drawn at the bottom and the list scrolls up when full.
     list: Vec<(String, Rgb565)>,
-    /// The expected messages (in use or not), as the main code last gave them, plus taps since.
+    /// The AP messages (in use or not), as the main code last gave them, plus taps since.
     lib: Vec<(String, bool)>,
-    /// First expected message shown.
+    /// First AP message shown.
     lib_top: usize,
     /// Delete mode: the next tap on a message deletes it.
     deleting: bool,
     /// The new message being typed.
     entry: String,
-    /// A line for the expected messages page or the keyboard (empty: the usual one).
+    /// A line for the AP messages page or the keyboard (empty: the usual one).
     note: String,
     /// What rows 0 and 1 show now (redrawn only when it changes).
     shown: [(String, Rgb565); 2],
@@ -1678,7 +1678,7 @@ impl Screen {
                 }
             }
             Page::Expect => {
-                self.text_at(10, 12, "Expected messages", FG, BG, 17);
+                self.text_at(10, 12, "AP messages", FG, BG, 11);
                 for b in EXP_BTNS.iter() {
                     let on = b.5 == Act::Delete && self.deleting;
                     self.button(b, on);
@@ -2086,7 +2086,7 @@ impl Settings {
 fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("");
     b.print(&format!(
-        "Q65 receiver: Q65-{}  {:.0}-{:.0} Hz  ADC{} ({})  auto start {}  expect: {}",
+        "Q65 receiver: Q65-{}  {:.0}-{:.0} Hz  ADC{} ({})  auto start {}  AP: {}",
         st.mode(),
         st.fmin,
         st.fmax,
@@ -2103,8 +2103,8 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print(&format!("  SD card: {}", sd_msg));
     b.print(&gps_status(timer_us()));
     b.print("  m30B  mode (period 15/30/60, submode A-E)     f600 1800  search range, Hz");
-    b.print("  xCQ GB3MHZ JO02  use an expected message, up to 3 (x alone stops using them)");
-    b.print("  e  list the expected messages in EXPECT.TXT    e+MSG add one    eN use / stop using N    e-N delete N");
+    b.print("  xCQ GB3MHZ JO02  use an AP (a priori) message, up to 3 (x alone stops using them)");
+    b.print("  e  list the AP messages in EXPECT.TXT    e+MSG add one    eN use / stop using N    e-N delete N");
     b.print("  g     go: decode every period, now and from every power-up once the clock is set");
     b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
     b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
@@ -2458,7 +2458,7 @@ fn main() -> ! {
     b.screen.cw = st.cw;
     b.screen.rot = st.rot;
     b.screen.cal = st.cal;
-    // the expected messages: those in flash until EXPECT.TXT is read
+    // the AP messages: those in flash until EXPECT.TXT is read
     let mut lib: Vec<(String, bool)> = st.expect.iter().map(|e| (e.0.clone(), true)).collect();
     b.screen.lib = lib.clone();
     b.screen.redraw();
@@ -2496,7 +2496,7 @@ fn main() -> ! {
                     Ok(Some((l, bad))) => {
                         lib = l;
                         let n = lib.iter().filter(|e| e.1).count();
-                        b.print(&format!("-- {}: {} expected messages, {} in use", LIB_FILE, lib.len(), n));
+                        b.print(&format!("-- {}: {} AP messages, {} in use", LIB_FILE, lib.len(), n));
                         if bad > 0 {
                             b.print(&format!("!! {}: {} lines skipped (too long, cannot be encoded, or over {})", LIB_FILE, bad, LIB_MAX));
                         }
@@ -2505,7 +2505,7 @@ fn main() -> ! {
                         }
                     }
                     Ok(None) => match lib_write(s, &lib) {
-                        Ok(()) => b.print(&format!("-- {} made, with the expected messages from flash", LIB_FILE)),
+                        Ok(()) => b.print(&format!("-- {} made, with the AP messages from flash", LIB_FILE)),
                         Err(e) => b.print(&format!("!! {} not written: {}", LIB_FILE, e)),
                     },
                     Err(e) => b.print(&format!("!! {} not read: {}", LIB_FILE, e)),
@@ -2803,23 +2803,23 @@ fn main() -> ! {
                 if msg.is_empty() {
                     lib.iter_mut().for_each(|e| e.1 = false);
                     lib_changed = true;
-                    b.print("-- no expected messages in use (still listed: e shows them)");
+                    b.print("-- no AP messages in use (still listed: e shows them)");
                 } else if let Some(p) = msg_problem(&msg) {
                     b.print(&format!("?? {} {}", msg, p));
                 } else {
                     match lib.iter().position(|e| e.0 == msg) {
-                        Some(i) if lib[i].1 => b.print(&format!("-- expect {} (already)", msg)),
-                        _ if in_use >= 3 => b.print("?? three expected messages in use already (x alone stops using them)"),
+                        Some(i) if lib[i].1 => b.print(&format!("-- AP {} (already)", msg)),
+                        _ if in_use >= 3 => b.print("?? three AP messages in use already (x alone stops using them)"),
                         Some(i) => {
                             lib[i].1 = true;
                             lib_changed = true;
-                            b.print(&format!("-- expect {}", msg));
+                            b.print(&format!("-- AP {}", msg));
                         }
                         None if lib.len() >= LIB_MAX => b.print(&format!("?? {} messages listed already (e-N deletes one)", LIB_MAX)),
                         None => {
                             lib.push((msg.clone(), true));
                             lib_changed = true;
-                            b.print(&format!("-- expect {}", msg));
+                            b.print(&format!("-- AP {}", msg));
                         }
                     }
                 }
@@ -2853,12 +2853,12 @@ fn main() -> ! {
                 } else {
                     match num(a) {
                         Some(i) if !lib[i].1 && lib.iter().filter(|e| e.1).count() >= 3 => {
-                            b.print("?? three expected messages in use already (eN on one of them stops using it)")
+                            b.print("?? three AP messages in use already (eN on one of them stops using it)")
                         }
                         Some(i) => {
                             lib[i].1 = !lib[i].1;
                             lib_changed = true;
-                            b.print(&format!("-- {} {}", if lib[i].1 { "expect" } else { "not using" }, lib[i].0));
+                            b.print(&format!("-- {} {}", if lib[i].1 { "AP" } else { "not using" }, lib[i].0));
                         }
                         None => b.print("?? e (list), e+MESSAGE (add), eN (use / stop using N), e-N (delete N)"),
                     }

@@ -28,8 +28,8 @@ The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (
    `powershell -ExecutionPolicy Bypass -File q65time.ps1 -Port COMn -Sync`.
 5. **Set it up and start it**, from the touch screen or a serial terminal:
    - touch screen: the first touch starts the touch calibration (three crosses); then use Menu →
-     Settings: period and submode, CW ID, Expected (the expected messages), Start;
-   - serial terminal: Enter shows the menu; for example `m30B`, `xCQ GB3MHZ JO02` (an expected
+     Settings: period and submode, CW ID, AP messages, Start;
+   - serial terminal: Enter shows the menu; for example `m30B`, `xCQ GB3MHZ JO02` (an AP
      message), `w1` (CW ID), then `g` to start.
 
    Or run `q65rx.ps1 -Port COMn -Mode 30B -Expect "CQ GB3MHZ JO02"` to do both of the last two steps
@@ -169,7 +169,7 @@ All 7 transmitted periods recorded under Pico timing decoded (nothing dropped, 9
 
 Captures every T/R period from the ADC (same input, filters and front end as `q65capture.uf2`),
 keeps the audio on an SD card, and decodes it on the Pico with the radio app's settings: a blind
-decode, then the tone-rank match of up to three expected messages. The time comes from a GPS
+decode, then the tone-rank match of up to three AP (a priori) messages. The time comes from a GPS
 (*GPS* below) or from the PC (*Time* above).
 
 SD card on SPI1: SCK GPIO10, the card's DI (MOSI) GPIO11, the card's DO (MISO) GPIO12 (pulled up),
@@ -181,12 +181,12 @@ files the first time: `Q65AUDIO.PCM` (3.6 MB: 4 slots of up to 58 s of 8 kHz s16
 a PC as raw PCM) and `Q65SPEC.TMP` (512 KB: the decoder's spill store, as on the radio). Other
 files are left alone, except `EXPECT.TXT` (below).
 
-The expected messages are kept in `EXPECT.TXT` on the card: a text file of up to 50 messages, one
+The AP (a priori) messages are kept in `EXPECT.TXT` on the card: a text file of up to 50 messages, one
 a line, with `*` before those in use (up to 3; the decoder tries only those). It can be edited on a
 PC too; lines starting with `#` are notes, and lines that cannot be encoded are skipped (the Pico
 reports how many). The ones in use are also kept in flash, so the receiver still has them without a
 card; the first time a card has no `EXPECT.TXT`, the Pico writes one from them. On the touch screen,
-Menu → Expected shows the list (green: in use): tap a message to use it or stop using it, Up / Down
+Menu → AP messages shows the list (green: in use): tap a message to use it or stop using it, Up / Down
 to scroll, Add to type a new one on the keyboard (it is used at once if fewer than 3 are), Delete
 then a message to delete it. By serial: `e` lists them numbered, `e+MESSAGE` adds one (not in use),
 `eN` uses or stops using number N, `e-N` deletes number N; `xMESSAGE` uses a message (adding it to
@@ -197,7 +197,7 @@ powershell -ExecutionPolicy Bypass -File q65rx.ps1 -Port COM28 -Mode 30B -Expect
 ```
 
 The script syncs the Pico's clock, sends the settings (input, mode, search range `-FMin`/`-FMax`,
-expected messages), starts it with `g`, prints each decode line and appends it to `q65rx.log`, and
+AP messages; `-Ap` is the same as `-Expect`), starts it with `g`, prints each decode line and appends it to `q65rx.log`, and
 resyncs the clock after each decode; it leaves the receiver running when it ends (`-Halt` stops it).
 In a terminal the same commands work by hand (Enter shows the menu; `i` the status; `d` sends the
 last capture as `DATA` / `END` for checking on the PC; `h` halts; `z` sets the clock to 00:00:00
@@ -210,7 +210,7 @@ about −0.5 s in a 30 s period) loses its first symbols and decodes only as a `
 WSJT-X searches DT −1.0 to +1.0 s (+5.5 s with its EME delay option); the decoder here searches up
 to +3.5 s, as far as the capture reaches (it ends 2 s before the period does).
 
-The settings (mode, search range, expected messages, input, auto start, and the timer's measured
+The settings (mode, search range, AP messages, input, auto start, and the timer's measured
 rate error) are kept in the
 second-last 4 KiB sector of flash (not the last: the RP2350-E10 workaround block every UF2 carries,
 addressed to 0x10ffff00, lands there on 4 MB of flash and erases it at each flash) and saved whenever they change (only if they differ; they apply from the next
@@ -280,7 +280,7 @@ card operations. The screen shows:
   no time or no SD card (blank while the time is from the PC);
 - a bar for how far through the period it is;
 - the last 12 decodes, newest at the top: time, message, Hz, DT, SNR (green blind, yellow with `T`
-  a match of an expected message). Periods with no decode are not listed;
+  a match of an AP message). Periods with no decode are not listed;
 - CW IDs (in cyan, `CW` in the DT column);
 - a Menu button at the top right.
 
@@ -291,8 +291,8 @@ Touch (XPT2046, `firmware/src/touch.rs`, the filtering of the board's C++ `Touch
 7 samples, medians, a pressure threshold, 50 ms hold) is read every 30 ms, about 0.2 ms each time,
 at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; the selected buttons
 green): Start / Stop, period 15 / 30 / 60 s, submode A to E, Manual Sync (the clock to 00:00:00 at
-the tap, as `z`), CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), Expected (the
-expected messages page, above), and Back. The buttons send
+the tap, as `z`), CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), AP messages (the
+AP messages page, above), and Back. The buttons send
 the serial commands (`g`, `h`, `m30B`, `z`, `w1`, `r`, `e…`, `x…`), so the settings are saved the same way; a change during a decode shows
 at once and applies after the decode. The input is not on the screen (GPIO28 unless changed by
 serial).

@@ -19,7 +19,7 @@
 .PARAMETER Mode      Period and submode, e.g. 30B, 60D, 15C.
 .PARAMETER FMin      Lowest frequency searched, Hz.
 .PARAMETER FMax      Highest frequency searched, Hz.
-.PARAMETER Expect    Up to three expected messages (tried when the blind decode fails).
+.PARAMETER Expect    Up to three AP (a priori) messages (tried when the blind decode fails).
 .PARAMETER Count     Stop after this many periods (0 = until Ctrl+C).
 .PARAMETER NoResync  Set the Pico's clock only at the start.
 .PARAMETER Log       Also append the RX lines to this file (default: q65rx.log next to this script).
@@ -31,7 +31,7 @@ param(
     [ValidatePattern('^(15|30|60)[A-Ea-e]$')][string]$Mode = "30B",
     [int]$FMin = 600,
     [int]$FMax = 1800,
-    [string[]]$Expect = @(),
+    [Alias("Ap")][string[]]$Expect = @(),
     [int]$Count = 0,
     [switch]$NoResync,
     [string]$Log = "",
@@ -100,8 +100,8 @@ try {
     Send-Cmd $sp "a$Adc" "-- input"
     Send-Cmd $sp "m$Mode" "-- mode"
     Send-Cmd $sp "f$FMin $FMax" "-- search"
-    Send-Cmd $sp "x" "-- no expected"
-    foreach ($e in $Expect) { Send-Cmd $sp "x$e" "-- expect" }
+    Send-Cmd $sp "x" "-- no AP"
+    foreach ($e in $Expect) { Send-Cmd $sp "x$e" "-- AP" }
     Send-Cmd $sp "g" "-- decoding"
 
     $period = [int]$Mode.Substring(0, 2)
