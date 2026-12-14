@@ -1367,7 +1367,7 @@ struct Screen {
     last_poll: u64,
     /// Commands from the buttons, for the main code to run as if typed.
     cmds: Vec<String>,
-    /// Newest first.
+    /// Oldest first: the newest is drawn at the bottom and the list scrolls up when full.
     list: Vec<(String, Rgb565)>,
     /// What rows 0 and 1 show now (redrawn only when it changes).
     shown: [(String, Rgb565); 2],
@@ -1506,8 +1506,10 @@ impl Screen {
     }
 
     fn add(&mut self, line: String, c: Rgb565) {
-        self.list.insert(0, (line, c));
-        self.list.truncate(LIST_ROWS);
+        if self.list.len() == LIST_ROWS {
+            self.list.remove(0);
+        }
+        self.list.push((line, c));
         if self.page == Page::Main {
             self.draw_list();
         }
