@@ -6,7 +6,8 @@ The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (
 - `q65bench.uf2`: how long decodes take, on captures stored in flash (below);
 - `q65capture.uf2`: audio from the ADC, sent to the PC as WAV files ([Audio capture](#audio-capture-q65captureuf2));
 - `q65rx.uf2`: the receiver: captures every period to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2));
-  besides Q65 it decodes JT4, JT65 and PI4 ([JT4, JT65 and PI4](#jt4-jt65-and-pi4)).
+  besides Q65 it decodes JT4, JT65 and PI4 ([JT4, JT65 and PI4](#jt4-jt65-and-pi4)), and can
+  identify an unknown beacon's mode ([Identify](#identify)).
 
 ## Quick start (the receiver)
 
@@ -33,6 +34,8 @@ The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (
      Settings: mode (Q65, JT4, JT65, PI4), period and submode, CW ID, AP messages;
    - serial terminal: Enter shows the menu; for example `m30B` (or `mJT4G`, `mJT65B`, `mPI4`),
      `xCQ GB3MHZ JO02` (an AP message), `w1` (CW ID).
+   - not sure of the beacon's mode: Menu → Settings → Identify (or `id`) finds it from a minute of
+     its signal ([Identify](#identify)).
 
    Or run `q65rx.ps1 -Port COMn -Mode 30B -Expect "CQ GB3MHZ JO02"` to do both of the last two steps
    and log the decodes.
@@ -180,7 +183,7 @@ CS GPIO22. FAT16 or FAT32, with or without a partition table (Windows formats sm
 one). At start the firmware picks the fastest SPI clock that reads block 0 the same as at 400 kHz
 (25 MHz on the test board once the LCD and touch chip selects are held high; before that, with
 them floating, 25 MHz failed and 18 MHz was used), checks a written block reads back, and makes two
-files the first time: `Q65AUDIO.PCM` (3.6 MB: 4 slots of up to 58 s of 8 kHz s16 audio, readable on
+files the first time: `Q65AUDIO.PCM` (3.8 MB: 4 slots of up to 60 s of 8 kHz s16 audio, readable on
 a PC as raw PCM) and `Q65SPEC.TMP` (512 KB: the decoder's spill store, as on the radio). Other
 files are left alone, except `EXPECT.TXT` (below).
 
@@ -212,14 +215,18 @@ AP messages; `-Ap` is the same as `-Expect`), starts it with `g`, prints each de
 resyncs the clock after each decode; it leaves the receiver running when it ends (`-Halt` stops it).
 In a terminal the same commands work by hand (Enter shows the menu; `i` the status; `d` sends the
 last capture as `DATA` / `END` for checking on the PC; `h` halts; `z` sets the clock to 00:00:00
-by hand, keeping the date if it had one; `w1` / `w0` CW ID on / off). The receiver's input is GPIO28 (ADC2) unless `a0` / `a1`
+by hand, keeping the date if it had one; `w1` / `w0` CW ID on / off; `id` identifies the mode). The receiver's input is GPIO28 (ADC2) unless `a0` / `a1`
 says otherwise.
 
-DT is shown as WSJT-X shows it, from the nominal TX start, and the capture starts on the period
-boundary as in WSJT-X and the radio app, so a signal that starts before the boundary (DT below
-about −0.5 s in a 30 s period) loses its first symbols and decodes only as a `T` match, if at all.
-WSJT-X searches DT −1.0 to +1.0 s (+5.5 s with its EME delay option); the decoder here searches up
-to +3.5 s, as far as the capture reaches (it ends 2 s before the period does).
+DT is shown as WSJT-X shows it, from the nominal TX start (0.5 s into a 15 or 30 s period, 1 s
+into a 60 s one), and the capture starts on the period boundary as in WSJT-X and the radio app, so a
+signal that starts before the boundary (DT below about −0.5 s in a 30 s period) loses its first
+symbols and decodes only as a `T` match, if at all. WSJT-X searches DT −1.0 to +1.0 s (+5.5 s with
+its EME delay option); the decoder here searches up to +3.5 s, as far as the capture reaches. Q65-30
+and Q65-60 captures end 2 s before the period does (DT up to +2 and +6 s). Q65-15's frame ends at
+13.25 s, so its capture is 14.9 s (DT up to +1.7 s; `hostcheck q15cap` checks this): the next
+capture is armed once its boundary is 20 ms away, so it cannot be the whole 15 s. (Before 15 Dec
+2026 it was 13 s, and a Q65-15 signal decoded only with DT below about −0.25 s.)
 
 The settings (mode, search range, AP messages, input, auto start, and the timer's measured
 rate error) are kept in the
@@ -247,7 +254,13 @@ the like go back to Q65, which keeps its own period and submode). The decoders a
   finer search in time and frequency), with the Reed-Solomon decoder of `mfsk-core` and WSJT-X's
   stochastic Chase decoding of the soft symbols, down to about −23 dB. Shorthand messages (RO, RRR,
   73) and the OOO report are not decoded. A word made of one repeated symbol (a steady carrier, as
-  in a PI4 beacon's minute) is a Reed-Solomon codeword and is refused.
+  in a PI4 beacon's minute) is a Reed-Solomon codeword and is refused. WSJT-X's acceptance test
+  let through false decodes from strong Q65 signals and carriers, and second decodes from the
+  sidelobes of a strong JT65 signal, so a decode must also have at most 42 hard-decision errors and
+  a sync contrast (the sync tone's power on sync symbols over its power on data symbols) of at least
+  3, with fewer errors allowed above contrast 12 (a strong signal has few). On the PC
+  (`hostcheck jt65sweep`) every JT65A–C decode at −22 dB and stronger still comes out and none is
+  wrong; the real Q65, JT4 and carrier recordings give no JT65 decodes (they gave 13 before).
 
 JT4 and JT65 send for about 47 s from 1 s after the minute, so their captures are 51 s long (the
 signal whole up to DT +2.9 s for JT4, +3.2 s for JT65; EME delay is 2.5 s) and the decode starts
@@ -278,6 +291,54 @@ the minute; no audio gaps, no missed decodes, stack peak 38 KB.
 `hostcheck modes` runs the PC checks (synthetic signals in each mode decoded, noise and the other
 modes giving nothing, the heap each takes); `hostcheck jt --mode JT4G files.wav|.pcm` decodes
 captures.
+
+### Identify
+
+For a beacon whose mode is not known: Menu → Settings → Identify (or `id` by serial) captures the
+next whole minute, then works out the mode, period, submode and period start from it and confirms
+them with the receiver's own decoders. The top row shows "Identify: waiting", "Identify:
+capturing", then "Identifying" with the decode animation; Identify again (or `id`) stops it. The
+receiver then carries on as before. A result is printed and goes on the main page in yellow, and
+the Settings page shows a "Use Q65-15C" (or similar) button that sets that mode, and the search
+range too if the signal is outside it. Serial shows the commands as well:
+
+```
+ID 21:58:00 Q65-15C (the period from 0 s)  CQ GB3MHZ JO02  1393 Hz  dt 1.47 s  snr 15.1 dB  [1 decodes tried, 35 s]
+-- to use it: mQ65-15C   (or Use Q65-15C on the Settings page)
+```
+
+How (`bench/src/identify.rs`):
+
+1. **Measure** (about 33 s on the Pico): the noise floor in each pair of bins from the quietest 2 s
+   blocks of the minute; steady carriers (a pair well over the floor whose power hardly changes
+   from frame to frame) are found block by block and left out; the blocks holding a spread of tones
+   (a data signal, not a carrier's or CW's one or two lines), if any, give the signal's lowest tone
+   and span, so a beacon's carrier and CW ID beside its data do not move them.
+2. **Rank** every mode, period, submode and period start with a matched filter in time (the band
+   above the lowest tone over the transmission against the rest of the minute) and on how well its
+   width fits the signal's span.
+3. **Confirm**: the best first, each decoded 40 Hz either side of the lowest tone; the first decode
+   is the answer (each mode's checks make a decode in the wrong mode most unlikely). Then all of
+   them again over the whole search range (several minutes on the Pico), and, if nothing decodes,
+   the minute is read as CW.
+
+The capture is 60 s, so the receiver's slots are 60 s (`Q65AUDIO.PCM` 3.8 MB; it grows by itself
+on an older card). Identify's heap peak is 213.5 KB on the PC (a Q65-60E decode's is 212.7 KB),
+inside the Pico's 220 KiB heap.
+
+Tests on the PC (`hostcheck idtest`: synthetic minutes in every mode and period start, random
+frequency, DT −0.5 to +2 s and SNR; `--random N`, `--seed S`, `--lift dB`, `--noise N`,
+`--thorough`): 24 of 24 set cases; 152 of 152 random ones; at each mode's decode limit 138 of 152
+in the first round and 151 of 152 with the thorough round; no wrong mode in any run, and nothing
+found in 30 noise-only minutes. The ten real GB3MHZ Q65-30B minutes (the 28 s captures joined)
+are found at the first try (`hostcheck identify [-v] files.wav|.pcm`).
+
+Test on the Pico (15 Dec 2026, the GB3MHZ simulator as Q65-15A, then Q65-15C, with its carrier
+and FSK CW ID at 30 s): the first version found nothing in 9 minutes (the CW's lower tone was taken
+for the lowest tone, and the carrier swamped the timing); with the carrier and spread-of-tones
+measurement above, the minute was found as Q65-15A at the first try on the PC, and on the Pico
+Q65-15C at the first try, 35 s after the minute ended (above). The receiver then decoded it every
+minute (Q65-15C at :00, SNR +9 to +16 dB).
 
 ### CW ID
 
@@ -366,7 +427,8 @@ Touch (XPT2046, `firmware/src/touch.rs`, the filtering of the board's C++ `Touch
 at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; the selected buttons
 green): mode Q65 / JT4 / JT65 / PI4, period 15 / 30 / 60 s (Q65 only), submode (A to E for Q65,
 A to G for JT4, A to C for JT65, none for PI4), CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), AP messages (the
-AP messages page, above), and Back. The buttons send
+AP messages page, above), Identify (as `id`; [Identify](#identify)), Use … (after an identify
+result), and Back. The buttons send
 the serial commands (`m30B`, `w1`, `r`, `e…`, `x…`), so the settings are saved the same way; a change during a decode shows
 at once and applies after the decode. The input is not on the screen (GPIO28 unless changed by
 serial).
@@ -414,9 +476,9 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 | Path | What |
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses, and `jtmodes` (the JT4, JT65 and PI4 decoders); [`decoder/README.md`](decoder/README.md) says where they come from |
-| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser, `cw.rs` the CW ID decoder, `modes.rs` the JT4 / JT65 / PI4 modes |
+| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser, `cw.rs` the CW ID decoder, `modes.rs` the JT4 / JT65 / PI4 modes, `identify.rs` the mode identify |
 | `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver, `src/touch.rs` the XPT2046 touch driver |
-| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `cw` reads CW IDs (WAV or raw `.pcm`, `--noise` dB, `--from` s); `gps` tests the NMEA parser; `jt` decodes JT4 / JT65 / PI4 files, `modes` checks those decoders |
+| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `cw` reads CW IDs (WAV or raw `.pcm`, `--noise` dB, `--from` s); `gps` tests the NMEA parser; `jt` decodes JT4 / JT65 / PI4 files, `modes` checks those decoders, `jt65sweep` JT65's sensitivity and false decodes; `identify` / `idtest` the mode identify on files / synthetic minutes; `q15cap` Q65-15's DT range |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
 | `tools/q65capture.ps1` | Windows script: records Q65 periods from the capture firmware as WAV files |

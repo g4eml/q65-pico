@@ -20,7 +20,9 @@
 //!  3. hard decisions + Reed-Solomon, then, if that fails, WSJT-X's stochastic Chase search
 //!     (`ftrsdap`: random erasures weighted by symbol reliability, the candidate codeword whose tones
 //!     hold the most power, the `nhard + nsoft` / runner-up gate), as ported in mfsk-core's
-//!     `jt65::chase`.
+//!     `jt65::chase`;
+//!  4. a codeword is kept only if its hard errors fit the sync tone's contrast ([`NHARD_MAX`]):
+//!     WSJT-X's gate alone passed false decodes from strong signals of other kinds.
 //!
 //! Derived from WSJT-X (C) K1JT et al. and mfsk-core (the RS code, the Chase search), GPL-3.0.
 
@@ -318,7 +320,9 @@ fn window(t: f32, nsps: f32, i: usize) -> (i32, i32) {
 
 /// Stage 2 for one candidate: the best (start, frequency) and the data symbols' tone powers
 /// s3[k][g] (k = the k-th data symbol in time, g = the tone above the sync tone, less 2).
-fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand, spacing: f32, s3: &mut [[f32; 64]; 63]) -> Result<(f32, f32), Abort> {
+/// Returns the start (samples), the sync tone frequency and the sync contrast: the sync tone's
+/// mean power in the 63 sync symbols over its mean power in the 63 data symbols.
+fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand, spacing: f32, s3: &mut [[f32; 64]; 63]) -> Result<(f32, f32, f32), Abort> {
     let dstep = DTSTEP * c.fs;
     let t_lo = cd.t - (NDT / 2) as f32 * dstep;
     let mut cf = [0.0f32; NDF];
@@ -326,6 +330,7 @@ fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand,
         *x = coef(cd.f + (m as f32 - (NDF / 2) as f32) * DFSTEP, c.fs);
     }
     let mut acc = [[0.0f32; NDF]; NDT];
+    let mut tot = [[0.0f32; NDF]; NDT];
     for i in 0..NSYM {
         if (c.poll)() {
             return Err(Abort);
@@ -334,11 +339,13 @@ fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand,
         let span_end = window(t_lo + (NDT - 1) as f32 * dstep, c.nsps, i).1;
         let x = rd.span(a0, (span_end - a0) as usize);
         let sg = if NPRC[i] == 1 { 1.0 } else { -1.0 };
-        for (k, row) in acc.iter_mut().enumerate() {
+        for (k, (row, trow)) in acc.iter_mut().zip(tot.iter_mut()).enumerate() {
             let (a, e) = window(t_lo + k as f32 * dstep, c.nsps, i);
             let w = &x[(a - a0) as usize..(e - a0) as usize];
-            for (m, v) in row.iter_mut().enumerate() {
-                *v += sg * goertzel(w, cf[m]);
+            for (m, (v, tv)) in row.iter_mut().zip(trow.iter_mut()).enumerate() {
+                let p = goertzel(w, cf[m]);
+                *v += sg * p;
+                *tv += p;
             }
         }
     }
@@ -352,6 +359,8 @@ fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand,
             }
         }
     }
+    let tb = tot[bk][bm];
+    let contrast = if tb > best { (tb + best) / (tb - best) } else { f32::MAX };
     let t = t_lo + bk as f32 * dstep;
     let f = cd.f + (bm as f32 - (NDF / 2) as f32) * DFSTEP;
     let mut cg = [0.0f32; 64];
@@ -373,7 +382,7 @@ fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand,
         }
         k += 1;
     }
-    Ok((t, f))
+    Ok((t, f, contrast))
 }
 
 /// WSJT-X ftrsdap.c's erasure-probability table (percent, before the x1.3), as in mfsk-core.
@@ -393,6 +402,27 @@ const NHARD_EXIT: u32 = 41;
 const NTOTAL_EXIT: f32 = 71.0;
 const ND0: f32 = 81.0;
 const R0: f32 = 0.87;
+/// Acceptance beyond WSJT-X's gate, which let through about one false decode a minute from strong
+/// non-JT65 signals (Q65, carriers) and from the sidelobes of strong JT65 ones.  Measured with
+/// `hostcheck`: true decodes at the threshold (-23 dB) have up to 44 hard errors and a sync
+/// contrast of 3.5 or more, and the contrast rises with the S/N as the hard errors fall (contrast
+/// 12: under 8 errors; 16: none); the false ones had 43..51 hard errors, mostly with a contrast
+/// of 25..230 (a tone keyed in step with the sync pattern by chance), some at 2.4..8.
+const NHARD_MAX: u32 = 42;
+const CONTRAST_MIN: f32 = 3.0;
+/// above this contrast the hard errors allowed fall by 2 per unit of contrast, to `NHARD_STRONG`
+const CONTRAST_STRONG: f32 = 12.0;
+const NHARD_STRONG: u32 = 10;
+
+/// The receiver's acceptance test of a codeword (see [`NHARD_MAX`]).
+fn plausible(nhard: u32, contrast: f32) -> bool {
+    let allowed = if contrast > CONTRAST_STRONG {
+        (NHARD_MAX as f32 - 2.0 * (contrast - CONTRAST_STRONG)).max(NHARD_STRONG as f32)
+    } else {
+        NHARD_MAX as f32
+    };
+    contrast >= CONTRAST_MIN && nhard as f32 <= allowed
+}
 
 fn info_bytes(info: &[u8; 12]) -> [u8; 9] {
     let mut d = [0u8; 9];
@@ -423,7 +453,9 @@ fn constant(info: &[u8; 12]) -> bool {
 }
 
 /// Hard decisions + RS, then the stochastic Chase search; the 12 info symbols if accepted.
-fn rs_decode(rs: &Rs63_12, s3: &[[f32; 64]; 63], poll: &mut dyn FnMut() -> bool) -> Result<Option<[u8; 12]>, Abort> {
+/// The message symbols and the number of hard errors (channel symbols whose strongest tone is not
+/// the codeword's).
+fn rs_decode(rs: &Rs63_12, s3: &[[f32; 64]; 63], poll: &mut dyn FnMut() -> bool) -> Result<Option<([u8; 12], u32)>, Abort> {
     let mut sym = [0u8; 63];
     let mut sym2 = [0u8; 63];
     let mut conf = [0.0f32; 63];
@@ -450,7 +482,8 @@ fn rs_decode(rs: &Rs63_12, s3: &[[f32; 64]; 63], poll: &mut dyn FnMut() -> bool)
     deinterleave(&mut rel);
     if let Some((info, _)) = rs.decode_jt65_erasures(&sym, &[]) {
         if !constant(&info) {
-            return Ok(Some(info));
+            let sent = rs.encode_jt65(&info);
+            return Ok(Some((info, (0..63).filter(|&i| sent[i] != sym[i]).count() as u32)));
         }
     }
     let nsum: f32 = rel.iter().sum();
@@ -517,12 +550,12 @@ fn rs_decode(rs: &Rs63_12, s3: &[[f32; 64]; 63], poll: &mut dyn FnMut() -> bool)
             }
         }
     }
-    let Some((info, _, ntotal)) = best else { return Ok(None) };
+    let Some((info, nhard, ntotal)) = best else { return Ok(None) };
     let rtt = if pp1 > 0.0 { pp2 / pp1 } else { 0.0 };
     if ntotal > ND0 || rtt > R0 {
         return Ok(None);
     }
-    Ok(Some(info))
+    Ok(Some((info, nhard)))
 }
 
 /// Decode one ~60 s JT65 period.
@@ -595,11 +628,12 @@ pub fn decode<S: SampleSource + ?Sized>(
         if decoded.iter().any(|&(f, t)| (cd.f - f).abs() <= 2.0 * spacing + 3.0 * c.df && (cd.t - t).abs() < c.nsps) {
             continue;
         }
-        let Ok((t, f)) = extract(&mut c, &mut rd, cd, spacing, s3) else { return out };
+        let Ok((t, f, contrast)) = extract(&mut c, &mut rd, cd, spacing, s3) else { return out };
         let info = match rs_decode(&rs, s3, &mut *c.poll) {
             Err(_) => return out,
             Ok(None) => continue,
-            Ok(Some(i)) => i,
+            Ok(Some((i, nhard))) if plausible(nhard, contrast) => i,
+            Ok(Some(_)) => continue,
         };
         let Some(text) = jt72::unpack(&info_bytes(&info)) else { continue };
         decoded.push((cd.f, cd.t));

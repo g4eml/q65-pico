@@ -4,7 +4,7 @@
 //!
 //! Audio: an ADC input (GPIO26..28) sampled at 96 kHz by DMA into a ring, filtered and decimated to
 //! 8 kHz 16-bit in a 2 ms timer interrupt (`q65bench::dsp`).  At each UTC period boundary the
-//! interrupt starts putting `period - 2` s of audio (JT4 / JT65: 51 s) into a RAM queue; the main code moves the queue
+//! interrupt starts putting `period - 2` s of audio (Q65-15: 14.9 s; JT4 / JT65: 51 s; identify: 60 s) into a RAM queue; the main code moves the queue
 //! to a slot of `Q65AUDIO.PCM` on the SD card, and decodes each finished slot (`q65bench::decode_rx`,
 //! blind then the tone-rank match of the AP messages) while the next period is queued and
 //! written.  JT4, JT65 and PI4 (one-minute modes) are decoded from the same captures by
@@ -15,7 +15,7 @@
 //! covers along with the card's own write delays).
 //!
 //! SD card on SPI1: SCK GPIO10, card's DI (MOSI) GPIO11, card's DO (MISO) GPIO12, CS GPIO22.  FAT16
-//! or FAT32, first partition; the two files are made (4.2 MB) the first time.
+//! or FAT32, first partition; the two files are made (4.4 MB) the first time.
 //!
 //! Time comes from a GPS (NMEA + PPS) or the USB serial port: the same `s` / `t` sync as the
 //! capture firmware (tools/q65time.ps1, tools/q65rx.ps1).
@@ -44,6 +44,9 @@
 //!   r             turn the LCD picture upside down
 //!   w1 / w0 / w   CW ID on / off / toggle: the period after a decode is read as Morse instead
 //!                 (PI4: every minute's ID from 25 s); off, no CW is read at all (`q65bench::cw`)
+//!   id            identify: capture the next whole minute and try every mode, period and submode on
+//!                 it (`q65bench::identify`; a few minutes); reports the mode and offers it (`id`
+//!                 again, or the Settings page's Identify button, stops it)
 //!   cal R S X0 X1 Y0 Y1   touch calibration (sent by the screen's calibration page)
 //!   (s, t, i, d and the settings commands work while running; l stops with the next line)
 //!   Enter         the menu
@@ -126,9 +129,11 @@ const REC_END: u32 = 0x5136_454e; // "Q6EN"
 const START_LEN: usize = 20;
 const END_LEN: usize = 16;
 
-/// `Q65AUDIO.PCM`: 4 slots of the longest capture (58 s), in 512-byte blocks.
+/// `Q65AUDIO.PCM`: 4 slots of the longest capture (identify's whole minute), in 512-byte blocks.
 const N_SLOTS: u32 = 4;
-const SLOT_BYTES: u32 = (58 * FS_OUT * 2).div_ceil(512) * 512;
+const SLOT_BYTES: u32 = (ID_CAP_S * FS_OUT * 2).div_ceil(512) * 512;
+/// Identify's capture, s: the whole minute.
+const ID_CAP_S: u32 = q65bench::identify::CAPTURE_S as u32;
 const AUDIO_BYTES: u32 = N_SLOTS * SLOT_BYTES;
 /// `Q65SPEC.TMP`: the decoder's spill store (3 candidates need 344 KB).
 const SPEC_BYTES: u32 = 512 * 1024;
@@ -172,8 +177,8 @@ struct Rx {
     clock: UtcClock,
     /// 0 = not capturing.
     period: u32,
-    /// Seconds captured from each period boundary (see [`ModeSel::cap_secs`]).
-    cap_s: u32,
+    /// Milliseconds captured from each period boundary (see [`ModeSel::cap_ms`]).
+    cap_ms: u32,
     state: RecState,
     /// Bytes of audio lost to a full queue and still to be queued as silence (keeps the length).
     owed: u32,
@@ -190,6 +195,8 @@ struct Rx {
     gps: Gps,
     /// The clock was set by hand (`z`) and has had no GPS or PC sync since.
     manual: bool,
+    /// One capture only (identify's minute): `period` goes to 0 as it starts.
+    once: bool,
 }
 
 static mut RX: MaybeUninit<Rx> = MaybeUninit::uninit();
@@ -257,10 +264,11 @@ impl Rx {
         }
         self.settle();
         self.gps.tick(t_wr);
-        // arm for the next boundary at least 100 ms away, once the last capture is fully queued
+        // arm for the next boundary at least 20 ms away (10 runs of this interrupt), once the last
+        // capture is fully queued
         if self.period > 0 && matches!(self.state, RecState::Idle) && self.owed == 0 && self.end_pending.is_none() {
             if let Some(now_utc) = self.clock.utc_us(t_wr) {
-                let bnd = next_boundary(now_utc + 100_000, self.period);
+                let bnd = next_boundary(now_utc + 20_000, self.period);
                 let t_bnd = self.clock.timer_at(bnd).unwrap_or(t_wr);
                 let start_at = self.in_total + lag as u64 + t_bnd.saturating_sub(t_wr) * FS_IN as u64 / 1_000_000;
                 self.state = RecState::Armed { start_at, utc_s: bnd / 1_000_000 };
@@ -282,7 +290,7 @@ impl Rx {
             }
             if let RecState::Armed { start_at, utc_s } = self.state {
                 if self.in_total >= start_at + FILTER_DELAY_IN {
-                    let total = self.cap_s.min(self.period - 2) * FS_OUT * 2;
+                    let total = self.cap_ms.min(self.period * 1000) * (FS_OUT / 1000) * 2;
                     let mut h = [0u8; START_LEN];
                     h[0..4].copy_from_slice(&REC_START.to_le_bytes());
                     h[4..12].copy_from_slice(&utc_s.to_le_bytes());
@@ -290,6 +298,10 @@ impl Rx {
                     h[16..20].copy_from_slice(&total.to_le_bytes());
                     // no room even for the start record: skip this period
                     self.state = if q_push(&h) { RecState::Rec { left: total } } else { RecState::Idle };
+                    if self.once && matches!(self.state, RecState::Rec { .. }) {
+                        self.once = false;
+                        self.period = 0;
+                    }
                     self.late = 0;
                     self.clipped = 0;
                     self.lost = 0;
@@ -1349,6 +1361,9 @@ struct Board {
     usb: UsbDevice<'static, Bus>,
     serial: SerialPort<'static, Bus>,
     screen: Screen,
+    /// Typed while identify runs: a part line, and whole lines to run afterwards.
+    typed: String,
+    later: Vec<String>,
 }
 
 impl Board {
@@ -1391,6 +1406,26 @@ impl Platform for Board {
         self.poll();
         pump();
         self.screen.service();
+    }
+    /// Identify stops for the Identify button or `id` typed; other lines typed meanwhile run
+    /// afterwards.
+    fn stop(&mut self) -> bool {
+        self.poll();
+        let mut buf = [0u8; 64];
+        let n = self.serial.read(&mut buf).unwrap_or(0);
+        for &c in &buf[..n] {
+            if c != b'\r' && c != b'\n' {
+                if self.typed.len() < 64 {
+                    self.typed.push(c as char);
+                }
+            } else if !self.typed.trim().is_empty() {
+                let l = core::mem::take(&mut self.typed);
+                self.later.push(l);
+            }
+        }
+        let typed = self.later.iter().position(|l| l.trim() == "id").map(|i| self.later.remove(i)).is_some();
+        let tapped = self.screen.cmds.iter().position(|c| c == "id").map(|i| self.screen.cmds.remove(i)).is_some();
+        typed || tapped
     }
 }
 
@@ -1463,6 +1498,10 @@ enum Act {
     Bksp,
     Cancel,
     Ok,
+    /// Identify the mode (or stop identifying).
+    Identify,
+    /// Use the mode identify found.
+    UseFound,
 }
 
 /// x, y, w, h, label, action
@@ -1476,9 +1515,14 @@ const SET_SUB_Y: i32 = 166;
 const SET_ROW_H: i32 = 48;
 const SUB_LABELS: [&str; 7] = ["A", "B", "C", "D", "E", "F", "G"];
 
-/// The settings page's buttons for this mode (the submode row has as many as the family has).
-fn set_btns(sel: &ModeSel) -> Vec<Btn> {
+/// The settings page's buttons for this mode (the submode row has as many as the family has), and
+/// "Use <mode>" once identify has found one.
+fn set_btns(sel: &ModeSel, found: Option<&'static str>) -> Vec<Btn> {
     let mut v: Vec<Btn> = Vec::new();
+    v.push((100, 0, 120, 44, "Identify", Act::Identify));
+    if let Some(label) = found {
+        v.push((228, 0, 140, 44, label, Act::UseFound));
+    }
     v.push((376, 0, 104, 44, "Back", Act::Back));
     for (i, f) in Family::ALL.iter().enumerate() {
         v.push((130 + i as i32 * 86, SET_MODE_Y, 80, SET_ROW_H, f.name(), Act::Fam(*f)));
@@ -1591,6 +1635,10 @@ struct Screen {
     /// Decoding animation: frame number and when it was drawn.
     anim_frame: u32,
     anim_at: u64,
+    /// Identify: 0 off, 1 waiting for / capturing its minute, 2 trying the modes.
+    ident: u8,
+    /// What identify found: the settings page's button label and the commands it gives.
+    found: Option<(&'static str, Vec<String>)>,
 }
 
 impl Screen {
@@ -1623,6 +1671,8 @@ impl Screen {
             last_dec_draw_us: 0,
             anim_frame: 0,
             anim_at: 0,
+            ident: 0,
+            found: None,
         }
     }
 
@@ -1711,7 +1761,7 @@ impl Screen {
             Page::Settings => {
                 self.text_at(10, 12, "Settings", FG, BG, 8);
                 if self.decoding {
-                    self.text_at(110, 12, "(after this decode)", FG, BG, 19);
+                    self.text_at(10, 298, "(changes apply after this decode)", FG, BG, 33);
                 }
                 let ty = (SET_ROW_H - 20) / 2;
                 self.text_at(10, SET_MODE_Y + ty, "Mode", FG, BG, 4);
@@ -1723,12 +1773,13 @@ impl Screen {
                     self.text_at(10, SET_SUB_Y + ty, "Submode", FG, BG, 7);
                 }
                 let (p, sub) = (self.sel.period, self.sel.sub());
-                for b in set_btns(&self.sel).iter() {
+                for b in set_btns(&self.sel, self.found.as_ref().map(|f| f.0)).iter() {
                     let on = match b.5 {
                         Act::Fam(f) => f == self.sel.fam,
                         Act::Period(x) => x == p,
                         Act::Sub(x) => x == sub,
                         Act::Cw => self.cw,
+                        Act::Identify => self.ident > 0,
                         _ => false,
                     };
                     self.button(b, on);
@@ -1872,7 +1923,7 @@ impl Screen {
         let (x, y) = cal.map(raw, self.rot, self.lcd.width() as i32, self.lcd.height() as i32);
         let mut btns: Vec<Btn> = match self.page {
             Page::Main => MAIN_BTNS.to_vec(),
-            Page::Settings => set_btns(&self.sel),
+            Page::Settings => set_btns(&self.sel, self.found.as_ref().map(|f| f.0)),
             Page::Expect => EXP_BTNS.to_vec(),
             Page::Keys => key_btns(),
             Page::Cal(_) => Vec::new(),
@@ -1989,6 +2040,12 @@ impl Screen {
                 self.cw = !self.cw;
                 self.cmds.push(String::from(if self.cw { "w1" } else { "w0" }));
             }
+            Act::Identify => self.cmds.push(String::from("id")),
+            Act::UseFound => {
+                if let Some((_, cmds)) = self.found.take() {
+                    self.cmds.extend(cmds);
+                }
+            }
         }
         self.dirty = true;
     }
@@ -2018,7 +2075,15 @@ impl Screen {
             }
             None => r0.push_str("--:--:--"),
         }
-        let state = if self.decoding {
+        let state = if self.ident == 2 {
+            "Identifying"
+        } else if self.ident == 1 {
+            if with_rx(|r| matches!(r.state, RecState::Rec { .. }) && r.period == 0) {
+                "Identify: capturing"
+            } else {
+                "Identify: waiting"
+            }
+        } else if self.decoding {
             "Decoding"
         } else if self.running {
             "Capturing"
@@ -2027,7 +2092,11 @@ impl Screen {
         } else {
             "Halted (g starts)"
         };
-        let _ = write!(r0, " UTC  {}  {}", self.sel.name(), state);
+        if self.ident > 0 {
+            let _ = write!(r0, " UTC  {}", state);
+        } else {
+            let _ = write!(r0, " UTC  {}  {}", self.sel.name(), state);
+        }
         self.set_row(0, r0, Rgb565::WHITE);
 
         let (r1, c1) = if sd().is_none() {
@@ -2048,9 +2117,9 @@ impl Screen {
 
         // how far through the period
         let w = self.lcd.width();
-        let done = match (utc, self.running) {
+        let done = match (utc, self.running || self.ident == 1) {
             (Some(u), true) => {
-                let p = self.sel.cap_period() as i64 * 1_000_000;
+                let p = if self.ident == 1 { 60_000_000 } else { self.sel.cap_period() as i64 * 1_000_000 };
                 (u.rem_euclid(p) * w as i64 / p) as u16
             }
             _ => 0,
@@ -2232,15 +2301,18 @@ impl ModeSel {
             60
         }
     }
-    /// Seconds captured from the boundary, so the decode starts as soon as the signal can have
-    /// ended: Q65 to 2 s before the period ends; JT4 and JT65 (about 47 s from 1 s after the
+    /// Milliseconds captured from the boundary, so the decode starts as soon as the signal can
+    /// have ended: Q65-30 / Q65-60 to 2 s before the period ends (DT up to +2 / +6 s); Q65-15
+    /// 14.9 s, as its frame ends at 13.25 s with DT 0 (DT up to +1.65 s; the next capture is armed
+    /// only once its boundary is 20 ms away, so it can't be the whole 15 s); JT4 and JT65 (about 47 s from 1 s after the
     /// minute) 51 s, keeping DT up to about +3 s whole (EME delay is 2.5 s); PI4 58 s, for its
     /// CW ID from 25 s.
-    fn cap_secs(&self) -> u32 {
+    fn cap_ms(&self) -> u32 {
         match self.fam {
-            Family::Q65 => self.period - 2,
-            Family::Jt4 | Family::Jt65 => JT_CAP_S,
-            Family::Pi4 => 58,
+            Family::Q65 if self.period == 15 => 14_900,
+            Family::Q65 => (self.period - 2) * 1000,
+            Family::Jt4 | Family::Jt65 => JT_CAP_S * 1000,
+            Family::Pi4 => 58_000,
         }
     }
 }
@@ -2294,6 +2366,7 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
     b.print("  i  status    d  send the last capture    l  level meter    a0/a1/a2  input GPIO26/27/28");
     b.print("  w1/w0 CW ID on/off (all CW reading)    z  set the clock to 00:00:00 by hand");
+    b.print("  id    identify an unknown beacon's mode: the next whole minute, every mode tried (id again stops)");
     b.print("  r     turn the display picture upside down    (the touch screen's Menu button does most of this too)");
     if let Some(f) = last_fault() {
         b.print(&f);
@@ -2481,6 +2554,75 @@ fn print_jt(b: &mut Board, st: &Settings, d: &Done, r: Option<&q65bench::modes::
     }
 }
 
+/// After identify (done or stopped): back to the receiver's own captures if it was running.
+/// Returns whether it is running.
+fn resume(b: &mut Board, st: &Settings, was_running: bool) -> bool {
+    with_rx(|r| {
+        r.once = false;
+        if was_running {
+            r.period = st.cap_period();
+            r.cap_ms = st.sel().cap_ms();
+        } else {
+            r.period = 0;
+        }
+        if matches!(r.state, RecState::Armed { .. }) {
+            r.state = RecState::Idle;
+        }
+    });
+    b.screen.ident = 0;
+    b.screen.last_s = u64::MAX;
+    b.screen.dirty |= b.screen.page == Page::Settings;
+    was_running
+}
+
+/// Identify's result: a line, one on the screen, and the settings page's "Use <mode>" button.
+fn print_id(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::identify::IdResult) {
+    let mut tm = String::new();
+    let _ = hms(d.utc_s * 1_000_000, &mut tm);
+    tm.truncate(8);
+    let mut tail = format!("  [{} decodes tried, {:.0} s]", r.tries, r.ms as f32 / 1000.0);
+    if d.lost > 0 || d.late > 0 {
+        let _ = write!(tail, "  AUDIO GAPS: lost {} ms, late {}", d.lost / 16, d.late);
+    }
+    if d.clipped > 0 {
+        let _ = write!(tail, "  clipped {}", d.clipped);
+    }
+    match (&r.found, &r.cw) {
+        (Some(f), _) => {
+            let from = if f.period_s < 60 { format!(" (the period from {} s)", f.window_s) } else { String::new() };
+            b.print(&format!(
+                "ID {} {}{}  {}  {:.0} Hz  dt {:.2} s  snr {:.1} dB{}",
+                tm, f.mode, from, f.text, f.freq_hz, f.dt_s, f.snr_db, tail
+            ));
+            let mut cmds = alloc::vec![format!("m{}", f.mode)];
+            if f.freq_hz < st.fmin || f.freq_hz > st.fmax {
+                // the same width of search range, around the frequency found
+                let w = st.fmax - st.fmin;
+                let lo = (f.freq_hz - w / 2.0).clamp(100.0, 3500.0 - w);
+                cmds.push(format!("f{:.0} {:.0}", lo, lo + w));
+            }
+            b.print(&format!("-- to use it: {}   (or Use {} on the Settings page)", cmds.join("  then  "), f.mode));
+            b.screen.add(
+                format!("{} {:<22.22} {:>4.0} {:>+5.1} {:>3.0}", tm, format!("{} {}", f.mode, f.text), f.freq_hz, f.dt_s, f.snr_db),
+                Rgb565::YELLOW,
+            );
+            // (a few bytes kept for good each time: identify is run now and then)
+            let label: &'static str = alloc::boxed::Box::leak(format!("Use {}", f.mode).into_boxed_str());
+            b.screen.found = Some((label, cmds));
+            b.screen.dirty |= b.screen.page == Page::Settings;
+        }
+        (None, Some(c)) => {
+            b.print(&format!("ID {} no mode decoded; CW: {}  {:.0} Hz  {:.0} wpm{}", tm, c.text, c.mark_hz, c.wpm, tail));
+            b.screen.add(format!("{} {:<22.22} {:>4.0} {:>5} {:>3.0}", tm, format!("Identify: CW {}", c.text), c.mark_hz, "CW", c.snr_db), Rgb565::YELLOW);
+        }
+        (None, None) => {
+            let what = if r.stopped { "stopped" } else if r.signal.is_none() { "no signal stands out" } else { "nothing decoded" };
+            b.print(&format!("ID {} not identified: {}{}", tm, what, tail));
+            b.screen.add(format!("{} Identify: {}", tm, what), Rgb565::RED);
+        }
+    }
+}
+
 /// The line for a CW ID read (none is printed when nothing reads as Morse).
 fn print_cw(b: &mut Board, d: &Done, x: &q65bench::cw::CwResult, ms: u32) {
     let mut s = String::from("RX ");
@@ -2595,7 +2737,7 @@ fn main() -> ! {
         .unwrap()
         .device_class(2)
         .build();
-    let mut b = Board { usb, serial, screen: Screen::new(lcd) };
+    let mut b = Board { usb, serial, screen: Screen::new(lcd), typed: String::new(), later: Vec::new() };
 
     start_adc_dma();
     unsafe {
@@ -2607,7 +2749,7 @@ fn main() -> ! {
             period: 0,
             state: RecState::Idle,
             owed: 0,
-            cap_s: 28,
+            cap_ms: 28_000,
             end_pending: None,
             late: 0,
             clipped: 0,
@@ -2617,6 +2759,7 @@ fn main() -> ! {
             level: None,
             gps: Gps::new(timer_us()),
             manual: false,
+            once: false,
         });
     }
     // GPS: UART1 on GPIO4 (TX) / GPIO5 (RX), PPS on GPIO3
@@ -2690,6 +2833,8 @@ fn main() -> ! {
     // to the other parity, so the period after a decode is read as Morse.  A CW period with no
     // Morse is decoded in the mode too, so a decode there moves the CW periods to the other parity.
     let mut cw_parity: i64 = 1;
+    // identify under way: whether the receiver was running before (it carries on afterwards)
+    let mut ident: Option<bool> = None;
     let mut line = String::new();
     let mut was_open = false;
     let mut sd_msg = String::from("starting");
@@ -2749,12 +2894,12 @@ fn main() -> ! {
         }
 
         // ---- auto start: as soon as the card and the clock are ready ----
-        if st.auto && !running && sd().is_some() {
+        if st.auto && !running && ident.is_none() && sd().is_some() {
             if with_rx(|r| r.clock.is_synced()) {
-                let (p, c) = (st.cap_period(), st.sel().cap_secs());
+                let (p, c) = (st.cap_period(), st.sel().cap_ms());
                 with_rx(|r| {
                     r.period = p;
-                    r.cap_s = c;
+                    r.cap_ms = c;
                 });
                 running = true;
                 b.print(&format!("-- auto start: decoding every {} period", st.mode()));
@@ -2766,6 +2911,28 @@ fn main() -> ! {
 
         // ---- a finished capture: decode it ----
         if let Some(d) = wr().pending.take() {
+            // identify's whole minute: every mode tried on it
+            if d.bytes == ID_CAP_S * FS_OUT * 2 {
+                let Some(was_running) = ident.take() else {
+                    b.print("-- identify's capture not used (identify was stopped)");
+                    continue;
+                };
+                wr().busy = Some(d.slot);
+                led(true);
+                b.screen.ident = 2;
+                b.screen.set_decoding(true);
+                b.print("-- identify: trying the modes on the minute (a few minutes; id or the Identify button stops it)");
+                let src = SdPcm::new(d.slot * SLOT_BYTES, d.bytes as usize / 2);
+                let mut store = SdStore { ncols: 0, nrows: 0, dropped: Cell::new(0) };
+                let r = q65bench::identify::identify(&mut b, &src, &mut store, st.fmin, st.fmax, true);
+                wr().busy = None;
+                led(false);
+                b.screen.set_decoding(false);
+                running = resume(&mut b, &st, was_running);
+                print_id(&mut b, &st, &d, &r);
+                last = Some(d);
+                continue;
+            }
             wr().busy = Some(d.slot);
             led(true);
             b.screen.set_decoding(true);
@@ -2880,7 +3047,10 @@ fn main() -> ! {
         let mut buf = [0u8; 64];
         let n = b.serial.read(&mut buf).unwrap_or(0);
         // the touch screen's buttons give the same commands as the serial port
-        let mut cmds: Vec<(String, u64)> = b.screen.cmds.drain(..).map(|c| (c, timer_us())).collect();
+        let mut cmds: Vec<(String, u64)> = b.later.drain(..).chain(b.screen.cmds.drain(..)).map(|c| (c, timer_us())).collect();
+        if !b.typed.is_empty() {
+            line.push_str(&core::mem::take(&mut b.typed));
+        }
         for &c in &buf[..n] {
             if c != b'\r' && c != b'\n' {
                 if line.len() < 64 {
@@ -2958,6 +3128,34 @@ fn main() -> ! {
                 status(&mut b, &st, running, &sd_msg);
                 continue;
             }
+            if cmd == "id" {
+                if let Some(was_running) = ident.take() {
+                    running = resume(&mut b, &st, was_running);
+                    b.print("-- identify stopped");
+                } else if sd().is_none() {
+                    b.print(&format!("?? identify needs the SD card: {}", sd_msg));
+                } else if !with_rx(|r| r.clock.is_synced()) {
+                    b.print("?? identify needs the time (GPS, q65time.ps1 -Sync, or tap the clock for 00:00:00)");
+                } else {
+                    ident = Some(running);
+                    running = false;
+                    with_rx(|r| {
+                        r.period = 60;
+                        r.cap_ms = ID_CAP_S * 1000;
+                        r.once = true;
+                        if matches!(r.state, RecState::Armed { .. }) {
+                            r.state = RecState::Idle;
+                        }
+                    });
+                    b.screen.ident = 1;
+                    b.screen.found = None;
+                    b.screen.last_s = u64::MAX;
+                    b.screen.dirty |= b.screen.page == Page::Settings;
+                    b.print("-- identify: the next whole minute is captured, then every mode, period and submode is tried on it");
+                    b.print("   (a few minutes; id or the Identify button stops it; the receiver carries on afterwards)");
+                }
+                continue;
+            }
             if cmd == "d" {
                 match (last, sd()) {
                     (Some(d), Some(sd)) => {
@@ -2997,7 +3195,10 @@ fn main() -> ! {
             if cmd == "g" {
                 st.auto = true;
                 changed = true;
-                if running {
+                if let Some(w) = ident.as_mut() {
+                    *w = true;
+                    b.print(&format!("-- decoding every {} period once identify is done; auto start on", st.mode()));
+                } else if running {
                     b.print(&format!("-- decoding every {} period (already running); auto start on", st.mode()));
                 } else if sd().is_none() {
                     b.print(&format!("-- auto start on; waiting for the SD card: {}", sd_msg));
@@ -3005,10 +3206,10 @@ fn main() -> ! {
                     said_waiting = true;
                     b.print("-- auto start on; waiting for the time (GPS fix with PPS, or q65time.ps1 -Sync)");
                 } else {
-                    let (p, c) = (st.cap_period(), st.sel().cap_secs());
+                    let (p, c) = (st.cap_period(), st.sel().cap_ms());
                     with_rx(|r| {
                         r.period = p;
-                        r.cap_s = c;
+                        r.cap_ms = c;
                     });
                     running = true;
                     b.print(&format!("-- decoding every {} period; auto start on", st.mode()));
@@ -3017,7 +3218,13 @@ fn main() -> ! {
                 st.auto = false;
                 changed = true;
                 running = false;
+                if ident.take().is_some() {
+                    b.screen.ident = 0;
+                    b.screen.dirty |= b.screen.page == Page::Settings;
+                    b.print("-- identify stopped");
+                }
                 with_rx(|r| {
+                    r.once = false;
                     r.period = 0;
                     if matches!(r.state, RecState::Armed { .. }) {
                         r.state = RecState::Idle;
@@ -3036,13 +3243,13 @@ fn main() -> ! {
                             Family::Pi4 => {}
                             _ => st.jsub = sub,
                         }
-                        let (p, c) = (st.cap_period(), st.sel().cap_secs());
+                        let (p, c) = (st.cap_period(), st.sel().cap_ms());
                         changed = true;
                         if running {
                             // from the next boundary of the new period
                             with_rx(|r| {
                                 r.period = p;
-                                r.cap_s = c;
+                                r.cap_ms = c;
                                 if matches!(r.state, RecState::Armed { .. }) {
                                     r.state = RecState::Idle;
                                 }

@@ -13,6 +13,7 @@ pub mod clock;
 pub mod cw;
 pub mod dsp;
 pub mod gps;
+pub mod identify;
 pub mod modes;
 
 pub use q65beacon::{Decoded, SampleSource, SpectraStore};
@@ -32,6 +33,10 @@ pub trait Platform {
     fn print(&mut self, s: &str);
     /// Called often during a decode (rate-limited to about every 2 ms): keep USB alive etc.
     fn idle(&mut self) {}
+    /// Asked between the steps of a long job (identify): true stops it.
+    fn stop(&mut self) -> bool {
+        false
+    }
 }
 
 /// One benchmark case.

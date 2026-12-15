@@ -259,7 +259,7 @@ fn envelope<S: SampleSource>(src: &S, f: f32) -> Vec<f32> {
     out
 }
 
-fn hann(i: usize, n: usize) -> f32 {
+pub(crate) fn hann(i: usize, n: usize) -> f32 {
     0.5 - 0.5 * libm::cosf(2.0 * core::f32::consts::PI * i as f32 / n as f32)
 }
 
@@ -389,7 +389,7 @@ fn morse(s: &str) -> Option<char> {
 }
 
 /// In-place radix-2 complex FFT (length a power of two).
-fn fft(re: &mut [f32], im: &mut [f32]) {
+pub(crate) fn fft(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     let mut j = 0;
     for i in 1..n {

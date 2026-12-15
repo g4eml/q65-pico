@@ -44,9 +44,13 @@ fn main() {
         Some("rx") => rx_files(&args[2..]),
         Some("gps") => gps_test(),
         Some("cw") => cw_files(&args[2..]),
+        Some("identify") => identify_files(&args[2..]),
+        Some("idtest") => identify_test(&args[2..]),
         Some("msg") => msg_test(&args[2..]),
         Some("jt") => jt_files(&args[2..]),
         Some("modes") => modes_test(),
+        Some("jt65sweep") => jt65_sweep(&args[2..]),
+        Some("q15cap") => q15_cap(),
         _ => bench(args.iter().any(|a| a == "-v")),
     }
 }
@@ -205,7 +209,10 @@ fn rx_files(args: &[String]) {
         match &r.decoded {
             Some(d) => {
                 decoded += 1;
-                println!("{name}: {} {:.0} Hz dt {:.2} snr {:.1}{}  heap {} B, store {} B{}", d.text, d.freq_hz, d.dt_s, d.snr_db,
+                // DT as the receiver and WSJT-X show it: from the TX start (the decoder's is from the
+                // period start)
+                let tx0 = q65bench::modes::Family::Q65.tx_start_s(cfg.period_s);
+                println!("{name}: {} {:.0} Hz dt {:.2} snr {:.1}{}  heap {} B, store {} B{}", d.text, d.freq_hz, d.dt_s - tx0, d.snr_db,
                     if r.template { " (T)" } else { "" }, PEAK.load(Ordering::Relaxed) - base, store_bytes,
                     if store_dropped > 0 { " DROPPED" } else { "" });
             }
@@ -623,4 +630,275 @@ fn clock_test() {
     hms(t0_utc + 3_723_456_000, &mut s).unwrap();
     println!("   hms: {s}");
     println!("== {}", if ok { "all ok" } else { "FAILURES" });
+}
+
+/// Identify the mode of whole-minute captures (WAV or `.pcm`, from the minute); `-v` prints the
+/// measurement and the ranked candidates.
+fn identify_files(args: &[String]) {
+    let (mut thorough, mut fmin, mut fmax) = (false, 600.0f32, 1800.0f32);
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--thorough" => thorough = true,
+            "--fmin" => { i += 1; fmin = args[i].parse().unwrap(); }
+            "--fmax" => { i += 1; fmax = args[i].parse().unwrap(); }
+            "-v" => q65bench::identify::IDDEBUG.store(true, Ordering::Relaxed),
+            f => files.push(f.to_string()),
+        }
+        i += 1;
+    }
+    let mut store = vec![0f32; q65bench::STORE_F32];
+    let mut p = Pc(Instant::now());
+    for f in &files {
+        let pcm: &'static [u8] = Box::leak(if f.ends_with(".pcm") { std::fs::read(f).unwrap() } else { read_wav_8k(f) }.into_boxed_slice());
+        let src = q65bench::PcmI16::new(pcm);
+        let mut st = q65bench::RamStore::new(&mut store);
+        println!("{}:", f.rsplit('/').next().unwrap_or(f));
+        let base = CUR.load(Ordering::Relaxed);
+        PEAK.store(base, Ordering::Relaxed);
+        let r = q65bench::identify::identify(&mut p, &src, &mut st, fmin, fmax, thorough);
+        print_id(&r);
+        println!("   heap {:.1} KB at most", (PEAK.load(Ordering::Relaxed) - base) as f32 / 1000.0);
+    }
+}
+
+fn print_id(r: &q65bench::identify::IdResult) {
+    match (&r.found, &r.cw) {
+        (Some(f), _) => println!("   => {}{}  {}  {:.0} Hz  dt {:.2} s  snr {:.1} dB  ({} tries, {} ms)", f.mode,
+            if f.period_s < 60 { format!(" (period from {} s)", f.window_s) } else { String::new() }, f.text, f.freq_hz, f.dt_s, f.snr_db, r.tries, r.ms),
+        (None, Some(c)) => println!("   => CW  {}  {:.0} Hz  ({} tries, {} ms)", c.text, c.mark_hz, r.tries, r.ms),
+        (None, None) => println!("   => not identified  ({} tries, {} ms)", r.tries, r.ms),
+    }
+}
+
+/// Synthetic minutes in each mode (and noise only): is each identified, and how many decodes does
+/// it take?  `--thorough` also runs the slow round when the first fails.
+fn identify_test(args: &[String]) {
+    use q65bench::modes;
+    let thorough = args.iter().any(|a| a == "--thorough");
+    let verbose = args.iter().any(|a| a == "-v");
+    q65bench::identify::IDDEBUG.store(args.iter().any(|a| a == "-vv"), Ordering::Relaxed);
+    let only: Option<&String> = args.iter().find(|a| !a.starts_with('-') && a.parse::<f64>().is_err());
+    // --noise N alone: just the noise-only captures
+    let none = String::new();
+    let only = if args.iter().any(|a| a == "--noise") && args.iter().all(|a| a != "--random") { Some(&none) } else { only };
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut capture = |sig: &[f32], snr: f64| -> &'static [u8] {
+        let amp = 0.3f64;
+        let sd = (amp * amp / 2.0 / 10f64.powf(snr / 10.0) * 4000.0 / 2500.0).sqrt();
+        let mut b = Vec::with_capacity(2 * sig.len());
+        for &x in sig {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            let u1 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            let u2 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+            let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+            b.extend_from_slice(&(((x as f64 + sd * g) * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+        }
+        Box::leak(b.into_boxed_slice())
+    };
+    // (mode, period start s, message, tone 0 Hz, dt s, S/N dB)
+    let cases: &[(&str, u32, &str, f64, f64, f64)] = &[
+        ("Q65-15A", 0, "CQ G4EML IO91", 900.0, 0.2, -8.0),
+        ("Q65-15B", 30, "CQ GB3MHZ JO02", 1100.0, 0.0, -10.0),
+        ("Q65-15C", 45, "G4EML PA0JEM -12", 700.0, 0.5, -6.0),
+        ("Q65-30A", 0, "CQ G4EML IO91", 1000.0, 0.3, -12.0),
+        ("Q65-30B", 30, "CQ GB3MHZ JO02", 1063.0, 0.8, -10.0),
+        ("Q65-30C", 0, "PA0JEM G4EML R-10", 800.0, 0.0, -12.0),
+        ("Q65-30D", 30, "CQ G4EML IO91", 650.0, 0.2, -8.0),
+        ("Q65-60A", 0, "CQ G4EML IO91", 1200.0, 0.0, -15.0),
+        ("Q65-60B", 0, "CQ GB3MHZ JO02", 1000.0, 2.0, -15.0),
+        ("Q65-60C", 0, "G4EML OZ7IGY -15", 900.0, 0.4, -14.0),
+        ("Q65-60D", 0, "CQ G4ABC IO91", 1000.0, 0.0, -18.0),
+        ("Q65-60E", 0, "CQ G4EML IO91", 700.0, 0.0, -12.0),
+        ("JT4A", 0, "CQ G4EML IO91", 1000.0, 0.2, -15.0),
+        ("JT4D", 0, "OZ7IGY JO55", 820.0, 1.5, -16.0),
+        ("JT4F", 0, "GB3MHZ G4EML R-12", 700.0, 0.0, -14.0),
+        ("JT4G", 0, "GB3MHZ JO02", 1135.0, 0.4, -10.0),
+        ("JT4G", 0, "CQ GB3MHZ JO02", 900.0, 2.5, -20.0),
+        ("JT65A", 0, "CQ G4EML IO91", 1200.0, 0.0, -14.0),
+        ("JT65B", 0, "PA0JEM G4EML R-19", 1400.0, -0.5, -18.0),
+        ("JT65C", 0, "CQ DX G4EML", 1000.0, 0.1, -16.0),
+        ("PI4", 0, "OZ7IGY", 682.8125, 0.0, -12.0),
+        ("PI4", 0, "GB3MHZ", 1000.0, 0.4, -18.0),
+    ];
+    // -c MODE START MSG F0 DT SNR: that case alone
+    let custom: Vec<(String, u32, String, f64, f64, f64)> = match args.iter().position(|a| a == "-c") {
+        Some(i) => vec![(args[i + 1].clone(), args[i + 2].parse().unwrap(), args[i + 3].clone(), args[i + 4].parse().unwrap(), args[i + 5].parse().unwrap(), args[i + 6].parse().unwrap())],
+        None => Vec::new(),
+    };
+    // --random N: N random cases (mode, period start, tone 0, dt, S/N 3..15 dB over the mode's
+    // rough threshold)
+    let random: Vec<(String, u32, String, f64, f64, f64)> = match args.iter().position(|a| a == "--random") {
+        Some(i) => {
+            let n: usize = args[i + 1].parse().unwrap();
+            // --lift dB: the lowest S/N over the threshold (3 dB)
+            let lift: f64 = args.iter().position(|a| a == "--lift").map_or(3.0, |j| args[j + 1].parse().unwrap());
+            let mut rs = 0x9E37_79B9_7F4A_7C15u64 ^ args.iter().position(|a| a == "--seed").map_or(0, |j| args[j + 1].parse::<u64>().unwrap());
+            let mut rnd = move || { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; (rs >> 11) as f64 / 9007199254740992.0 };
+            // (mode, threshold dB)
+            let modes_thr: &[(&str, f64)] = &[
+                ("Q65-15A", -18.0), ("Q65-15B", -17.0), ("Q65-15C", -16.0),
+                ("Q65-30A", -21.0), ("Q65-30B", -20.0), ("Q65-30C", -19.0), ("Q65-30D", -18.0),
+                ("Q65-60A", -24.0), ("Q65-60B", -23.0), ("Q65-60C", -22.0), ("Q65-60D", -21.0), ("Q65-60E", -20.0),
+                ("JT4A", -23.0), ("JT4B", -23.0), ("JT4C", -22.0), ("JT4D", -22.0), ("JT4E", -21.0), ("JT4F", -21.0), ("JT4G", -20.0),
+                ("JT65A", -22.0), ("JT65B", -22.0), ("JT65C", -21.0), ("PI4", -20.0),
+            ];
+            let msgs = ["CQ G4EML IO91", "GB3MHZ JO02", "CQ GB3MHZ JO02", "PA0JEM G4EML R-19", "G4EML OZ7IGY -15", "CQ DX G4EML"];
+            let pi4 = ["GB3MHZ", "OZ7IGY", "OZ2M/P", "G4EML"];
+            (0..n).map(|_| {
+                let (m, thr) = modes_thr[(rnd() * modes_thr.len() as f64) as usize];
+                let (fam, period, sub) = modes::parse_mode(m).unwrap();
+                let w = period * ((rnd() * (60 / period) as f64) as u32);
+                let mut msg;
+                loop {
+                    msg = if fam == modes::Family::Pi4 { pi4[(rnd() * 4.0) as usize] } else { msgs[(rnd() * msgs.len() as f64) as usize] };
+                    let mut probe = vec![0f32; 8000 * 60];
+                    if modes::synth_into(&mut probe, fam, period, sub, msg, 1000.0, 1.0, 0.3) {
+                        break;
+                    }
+                }
+                let f0 = (650.0 + rnd() * 700.0).round();
+                let dt = ((rnd() * 2.5 - 0.5) * 10.0).round() / 10.0;
+                let snr = (thr + lift + rnd() * 12.0).round();
+                (m.to_string(), w, msg.to_string(), f0, dt, snr)
+            }).collect()
+        }
+        None => Vec::new(),
+    };
+    let custom = if random.is_empty() { custom } else { random };
+    let only = if custom.is_empty() { only } else { None };
+    let list: Vec<(&str, u32, &str, f64, f64, f64)> = if custom.is_empty() {
+        cases.to_vec()
+    } else {
+        custom.iter().map(|c| (c.0.as_str(), c.1, c.2.as_str(), c.3, c.4, c.5)).collect()
+    };
+    let mut store = vec![0f32; q65bench::STORE_F32];
+    let mut p = Quiet(Instant::now(), verbose);
+    let (mut good, mut n) = (0, 0);
+    for &(m, w, msg, f0, dt, snr) in &list {
+        if only.is_some_and(|o| o.as_str() != m) {
+            continue;
+        }
+        let (fam, period, sub) = modes::parse_mode(m).unwrap();
+        let mut sig = vec![0f32; q65bench::identify::CAPTURE_S * 8000];
+        let start = w as f64 + fam.tx_start_s(period) as f64 + dt;
+        assert!(modes::synth_into(&mut sig, fam, period, sub, msg, f0, start, 0.3), "{msg}: cannot be sent in {m}");
+        let pcm = capture(&sig, snr);
+        if let Some(d) = std::env::var_os("IDTEST_SAVE") {
+            std::fs::write(std::path::Path::new(&d).join(format!("{m}_{w}_{snr}.pcm")), pcm).unwrap();
+        }
+        let src = q65bench::PcmI16::new(pcm);
+        let mut st = q65bench::RamStore::new(&mut store);
+        let r = q65bench::identify::identify(&mut p, &src, &mut st, 600.0, 1800.0, thorough);
+        let ok = r.found.as_ref().is_some_and(|f| f.fam == fam && f.period_s == period && f.submode == sub && f.text == msg && (period == 60 || f.window_s == w));
+        n += 1;
+        good += ok as usize;
+        let got = r.found.as_ref().map_or(String::from("not identified"), |f| format!("{} from {} s: {} dt {:+.2}", f.mode, f.window_s, f.text, f.dt_s));
+        let wrong = r.found.is_some() && !ok;
+        println!("   {} {:<8} from {:>2} s {:>4} dB  {:>4} Hz dt {:+.1}  {:<18} -> {}  [{} tries, {:.1} s]", if ok { "ok   " } else if wrong { "WRONG" } else { "FAIL " }, m, w, snr, f0, dt, msg, got, r.tries, r.ms as f32 / 1000.0);
+    }
+    // noise only: nothing (CW none either)
+    let noise_n = args.iter().position(|a| a == "--noise").map_or(2, |i| args[i + 1].parse().unwrap());
+    for snr in vec![0.0; noise_n] {
+        let sig = vec![0f32; q65bench::identify::CAPTURE_S * 8000];
+        let src = q65bench::PcmI16::new(capture(&sig, snr));
+        let mut st = q65bench::RamStore::new(&mut store);
+        let r = q65bench::identify::identify(&mut p, &src, &mut st, 600.0, 1800.0, thorough);
+        let ok = r.found.is_none() && r.cw.is_none();
+        n += 1;
+        good += ok as usize;
+        println!("   {} noise only            -> {}  [{} tries, {:.1} s]", if ok { "ok  " } else { "FAIL" },
+            r.found.as_ref().map_or(String::from("nothing"), |f| format!("{} {}", f.mode, f.text)), r.tries, r.ms as f32 / 1000.0);
+    }
+    println!("== {} of {} right", good, n);
+}
+
+/// A platform that prints nothing (the identify test's progress lines).
+struct Quiet(Instant, bool);
+impl q65bench::Platform for Quiet {
+    fn now_us(&mut self) -> u64 {
+        self.0.elapsed().as_micros() as u64
+    }
+    fn print(&mut self, s: &str) {
+        if self.1 {
+            println!("      {s}");
+        }
+    }
+}
+
+/// `hostcheck jt65sweep [n]`: n JT65 test signals per submode and S/N, from -24 to -10 dB, in
+/// Gaussian noise; counts the right, wrong and missing decodes (a strong signal must give one
+/// decode, not its sidelobes as well).
+fn jt65_sweep(args: &[String]) {
+    use q65bench::modes;
+    let reps: usize = args.first().map_or(6, |a| a.parse().unwrap());
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let msgs = ["CQ G4EML IO91", "PA0JEM G4EML R-19", "CQ DX G4EML", "G4EML OZ7IGY -21", "CQ GB3MHZ JO02"];
+    let (mut tgood, mut tbad) = (0, 0);
+    for sub in 0..3u8 {
+        for snr in [-24.0f64, -23.0, -22.0, -20.0, -16.0, -12.0, -10.0] {
+            let (mut good, mut bad) = (0, 0);
+            for r in 0..reps {
+                let msg = msgs[r % msgs.len()];
+                let sig = modes::synth(modes::Family::Jt65, sub, msg, 900.0 + 37.0 * r as f64, 0.3, 0.3, 58.0).unwrap();
+                let n = 58 * 8000;
+                let sd = (0.3f64 * 0.3 / 2.0 / 10f64.powf(snr / 10.0) * 4000.0 / 2500.0).sqrt();
+                let mut b = Vec::with_capacity(2 * n);
+                for k in 0..n {
+                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                    let u1 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                    let u2 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+                    let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+                    b.extend_from_slice(&(((sig[k] as f64 + sd * g) * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+                }
+                let src = q65bench::PcmI16::new(Box::leak(b.into_boxed_slice()));
+                let mut p = Pc(Instant::now());
+                let d = modes::decode(&mut p, &src, modes::Family::Jt65, sub, 600.0, 1800.0);
+                for x in &d.decodes {
+                    if x.text == msg { good += 1 } else { bad += 1; println!("   wrong: {} {snr} dB: {}", modes::mode_name(modes::Family::Jt65, 60, sub), x.text) }
+                }
+            }
+            println!("{} {snr:>4} dB: {good} of {reps} decoded, {bad} wrong", modes::mode_name(modes::Family::Jt65, 60, sub));
+            (tgood, tbad) = (tgood + good, tbad + bad);
+        }
+    }
+    println!("== {tgood} right, {tbad} wrong");
+}
+
+/// Q65-15A at DT -0.5..+2.1 s, decoded as the receiver does from a 13 s and a 14.9 s capture
+/// (the old and the new); prints the DT the receiver shows (from the TX start, as WSJT-X).
+fn q15_cap() {
+    use q65bench::modes;
+    let msg = "CQ G4EML IO91";
+    for cap in [13.0f64, 14.9] {
+        let mut line = format!("capture {cap:>4} s:");
+        for dt10 in (-5..=21).step_by(2) {
+            let dt = dt10 as f64 / 10.0;
+            let n = (cap * 8000.0) as usize;
+            let mut sig = vec![0f32; 20 * 8000];
+            assert!(modes::synth_into(&mut sig, modes::Family::Q65, 15, 0, msg, 1000.0, 0.5 + dt, 0.05));
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ dt10 as u64;
+            let mut b = Vec::with_capacity(2 * n);
+            for k in 0..n {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                let u1 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                let u2 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+                let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+                b.extend_from_slice(&(((sig[k] as f64 + 0.1 * g) * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+            }
+            let src = q65bench::PcmI16::new(Box::leak(b.into_boxed_slice()));
+            let mut store = vec![0f32; q65bench::STORE_F32];
+            let mut st = q65bench::RamStore::new(&mut store);
+            let mut p = Pc(Instant::now());
+            let cfg = q65bench::RxConfig { period_s: 15, submode: 0, fmin: 600.0, fmax: 1800.0, expect: Vec::new() };
+            let r = q65bench::decode_rx(&mut p, &src, &mut st, &cfg);
+            let ok = r.decoded.as_ref().is_some_and(|d| d.text == msg);
+            line += &format!("  {dt:+.1}:{}", if ok { format!("{:+.2}", r.decoded.as_ref().unwrap().dt_s - 0.5) } else { "--".into() });
+        }
+        println!("{line}");
+    }
 }

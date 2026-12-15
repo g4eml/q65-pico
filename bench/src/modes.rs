@@ -146,20 +146,38 @@ pub fn decode<P: Platform, S: SampleSource + ?Sized>(p: &mut P, src: &S, fam: Fa
 }
 
 /// A test signal: `msg` in the mode as 8 kHz audio of `seconds`, starting `dt` s after the mode's
-/// TX start, tone 0 (JT65: the sync tone) at `f0` Hz, peak amplitude `amp`.  Phase-continuous FSK
-/// with exact fractional symbol timing.  None if the message cannot be sent in the mode.
+/// TX start in a one-minute period, tone 0 (JT65: the sync tone) at `f0` Hz, peak amplitude `amp`.
+/// None if the message cannot be sent in the mode.
 pub fn synth(fam: Family, submode: u8, msg: &str, f0: f64, dt: f64, amp: f64, seconds: f64) -> Option<Vec<f32>> {
+    let mut out = vec![0.0f32; (seconds * 8000.0) as usize];
+    synth_into(&mut out, fam, 60, submode, msg, f0, fam.tx_start_s(60) as f64 + dt, amp).then_some(out)
+}
+
+/// Add `msg` in the mode (Q65: of `period_s`) to `out` (8 kHz), its first symbol at `start_s` s,
+/// tone 0 at `f0` Hz.  Phase-continuous FSK with exact fractional symbol timing.  False if the
+/// message cannot be sent in the mode.
+pub fn synth_into(out: &mut [f32], fam: Family, period_s: u32, submode: u8, msg: &str, f0: f64, start_s: f64, amp: f64) -> bool {
     let (tones, rate, spacing): (Vec<u8>, f64, f64) = match fam {
-        Family::Jt4 => (jtmodes::jt4::encode(msg)?.to_vec(), 11025.0 / 2520.0, jtmodes::jt4::tone_spacing(submode) as f64),
-        Family::Jt65 => (jtmodes::jt65::encode(msg)?.to_vec(), 11025.0 / 4096.0, jtmodes::jt65::tone_spacing(submode) as f64),
+        Family::Jt4 => match jtmodes::jt4::encode(msg) {
+            Some(t) => (t.to_vec(), 11025.0 / 2520.0, jtmodes::jt4::tone_spacing(submode) as f64),
+            None => return false,
+        },
+        Family::Jt65 => match jtmodes::jt65::encode(msg) {
+            Some(t) => (t.to_vec(), 11025.0 / 4096.0, jtmodes::jt65::tone_spacing(submode) as f64),
+            None => return false,
+        },
         Family::Pi4 => (jtmodes::pi4::encode(msg).to_vec(), 6.0, jtmodes::pi4::TONE_SPACING as f64),
-        Family::Q65 => return None,
+        Family::Q65 => match crate::pack_msg(msg) {
+            Some(bits) => {
+                let rate = q65_baud(period_s) as f64;
+                (q65beacon::mfsk_core::q65::tx::encode_channel_symbols(&bits).to_vec(), rate, rate * (1u32 << submode) as f64)
+            }
+            None => return false,
+        },
     };
     let fs = 8000.0;
-    let n = (seconds * fs) as usize;
-    let mut out = vec![0.0f32; n];
     let nsps = fs / rate;
-    let s0 = libm::round((fam.tx_start_s(60) as f64 + dt) * fs) as i64;
+    let s0 = libm::round(start_s * fs) as i64;
     let mut ph = 0.0f64;
     for (k, &t) in tones.iter().enumerate() {
         let a = libm::round(k as f64 * nsps) as i64;
@@ -167,8 +185,8 @@ pub fn synth(fam: Family, submode: u8, msg: &str, f0: f64, dt: f64, amp: f64, se
         let w = core::f64::consts::TAU * (f0 + t as f64 * spacing) / fs;
         for j in a..e {
             let i = s0 + j;
-            if i >= 0 && (i as usize) < n {
-                out[i as usize] = (amp * libm::sin(ph)) as f32;
+            if i >= 0 && (i as usize) < out.len() {
+                out[i as usize] += (amp * libm::sin(ph)) as f32;
             }
             ph += w;
             if ph > core::f64::consts::TAU {
@@ -176,5 +194,10 @@ pub fn synth(fam: Family, submode: u8, msg: &str, f0: f64, dt: f64, amp: f64, se
             }
         }
     }
-    Some(out)
+    true
+}
+
+/// Q65 symbol rate, baud (WSJT-X: 1800 / 3600 / 7200 samples at 12 kHz).
+pub fn q65_baud(period_s: u32) -> f32 {
+    12000.0 / (period_s as f32 * 120.0)
 }
