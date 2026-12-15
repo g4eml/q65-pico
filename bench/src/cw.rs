@@ -34,6 +34,8 @@ const MAX_SHIFT: f32 = 1000.0;
 const MAX_FIT: f32 = 0.25;
 const MIN_PRESENCE: f32 = 0.8;
 const MIN_CONTRAST_DB: f32 = 6.0;
+/// FSK: a tone counts as there above this share of its key-on level (-7 dB).
+const FSK_ON: f32 = 0.2;
 
 #[derive(Clone, Debug)]
 pub struct CwResult {
@@ -111,9 +113,8 @@ pub fn read<S: SampleSource>(src: &S) -> Option<CwResult> {
         None => 0.0,
     };
     let contrast = {
-        let mut s = e1.clone();
-        s.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
-        10.0 * libm::log10f(s[s.len() * 95 / 100] / s[s.len() / 5].max(1e-12))
+        let (lo, hi) = two_levels(&e1);
+        10.0 * libm::log10f(hi / lo)
     };
     // smoothing over 1, 3 or 5 frames (10 to 50 ms): more helps weak, slow signals
     for w in [1usize, 3, 5] {
@@ -121,15 +122,16 @@ pub fn read<S: SampleSource>(src: &S) -> Option<CwResult> {
         let mut tries: Vec<(Vec<bool>, f32, Option<f32>, f32)> = Vec::new();
         if let (Some(n2), Some(f2)) = (&n2, f2) {
             let b = smooth(n2, w);
-            let k: Vec<bool> = a.iter().zip(&b).map(|(x, y)| x > y).collect();
-            let inv: Vec<bool> = k.iter().map(|&v| !v).collect();
+            // a tone stronger than the other and itself there (else key up: before and after the
+            // keyed carrier, as around a PI4 beacon's ID)
+            let k: Vec<bool> = a.iter().zip(&b).map(|(x, y)| x > y && *x > FSK_ON).collect();
+            let inv: Vec<bool> = a.iter().zip(&b).map(|(x, y)| y > x && *y > FSK_ON).collect();
             tries.push((k, f1, Some(f2), presence));
             tries.push((inv, f2, Some(f1), presence));
         }
-        // on-off, against the geometric mean of the quiet and loud levels (the scaled loud level is 1)
-        let mut q = a.clone();
-        q.sort_unstable_by(|x, y| x.partial_cmp(y).unwrap());
-        let thr = libm::sqrtf(q[q.len() / 5].max(1e-12));
+        // on-off, against the geometric mean of the quiet and loud levels
+        let (lo, hi) = two_levels(&a);
+        let thr = libm::sqrtf(lo * hi);
         tries.push((a.iter().map(|&x| x > thr).collect(), f1, None, contrast));
         for (key, mark, space, presence) in tries {
             if let Some((text, wpm, chars, unknown, fit)) = read_morse(&vote(&key)) {
@@ -151,6 +153,25 @@ pub fn decode<S: SampleSource>(src: &S) -> Option<CwResult> {
 /// Accepted readings first, then the most characters read with the fewest unknown.
 fn rank(r: &CwResult) -> (bool, i32) {
     (accept(r), r.chars as i32 - 3 * r.unknown as i32)
+}
+
+/// The quiet and loud levels of an on-off keyed tone: a two-way split of the levels in dB
+/// (geometric means), so it does not depend on how much of the time the key is down (a PI4
+/// beacon's ID is followed by a long carrier).
+fn two_levels(e: &[f32]) -> (f32, f32) {
+    let mut q: Vec<f32> = e.iter().map(|&v| libm::log10f(v.max(1e-12))).collect();
+    q.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+    let (mut lo, mut hi) = (q[q.len() / 20], q[q.len() * 19 / 20]);
+    for _ in 0..10 {
+        let t = (lo + hi) / 2.0;
+        let k = q.partition_point(|&v| v < t);
+        if k == 0 || k == q.len() {
+            break;
+        }
+        lo = q[..k].iter().sum::<f32>() / k as f32;
+        hi = q[k..].iter().sum::<f32>() / (q.len() - k) as f32;
+    }
+    (libm::powf(10.0, lo), libm::powf(10.0, hi))
 }
 
 /// Levels divided by the key-on level (the 90th percentile).
@@ -342,7 +363,8 @@ fn read_morse(key: &[bool]) -> Option<(String, f32, usize, usize, f32)> {
             }
         } else if u >= 2.0 {
             flush(&mut sym, &mut text);
-            if u >= 5.0 {
+            // word gaps: 7 units, but 5 in a PI4 beacon's ID
+            if u >= 4.5 {
                 text.push(' ');
             }
         }

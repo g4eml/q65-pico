@@ -4,7 +4,7 @@
 //!
 //! Audio: an ADC input (GPIO26..28) sampled at 96 kHz by DMA into a ring, filtered and decimated to
 //! 8 kHz 16-bit in a 2 ms timer interrupt (`q65bench::dsp`).  At each UTC period boundary the
-//! interrupt starts putting `period - 2` s of audio into a RAM queue; the main code moves the queue
+//! interrupt starts putting `period - 2` s of audio (JT4 / JT65: 51 s) into a RAM queue; the main code moves the queue
 //! to a slot of `Q65AUDIO.PCM` on the SD card, and decodes each finished slot (`q65bench::decode_rx`,
 //! blind then the tone-rank match of the AP messages) while the next period is queued and
 //! written.  JT4, JT65 and PI4 (one-minute modes) are decoded from the same captures by
@@ -42,8 +42,8 @@
 //!   l             level meter once a second (Enter stops it)
 //!   aN            ADC input N: 0 = GPIO26 (pin 31), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34, the default)
 //!   r             turn the LCD picture upside down
-//!   w1 / w0 / w   CW ID in alternate periods on / off / toggle (the period after a decode is read
-//!                 as Morse instead; `q65bench::cw`)
+//!   w1 / w0 / w   CW ID on / off / toggle: the period after a decode is read as Morse instead
+//!                 (PI4: every minute's ID from 25 s); off, no CW is read at all (`q65bench::cw`)
 //!   cal R S X0 X1 Y0 Y1   touch calibration (sent by the screen's calibration page)
 //!   (s, t, i, d and the settings commands work while running; l stops with the next line)
 //!   Enter         the menu
@@ -172,6 +172,8 @@ struct Rx {
     clock: UtcClock,
     /// 0 = not capturing.
     period: u32,
+    /// Seconds captured from each period boundary (see [`ModeSel::cap_secs`]).
+    cap_s: u32,
     state: RecState,
     /// Bytes of audio lost to a full queue and still to be queued as silence (keeps the length).
     owed: u32,
@@ -280,7 +282,7 @@ impl Rx {
             }
             if let RecState::Armed { start_at, utc_s } = self.state {
                 if self.in_total >= start_at + FILTER_DELAY_IN {
-                    let total = (self.period - 2) * FS_OUT * 2;
+                    let total = self.cap_s.min(self.period - 2) * FS_OUT * 2;
                     let mut h = [0u8; START_LEN];
                     h[0..4].copy_from_slice(&REC_START.to_le_bytes());
                     h[4..12].copy_from_slice(&utc_s.to_le_bytes());
@@ -2180,7 +2182,8 @@ struct Settings {
     rot: u8,
     /// Touch screen calibration.
     cal: Option<Cal>,
-    /// CW ID in alternate periods: the period after a decode is read as Morse.
+    /// CW ID: the period after a decode is read as Morse (PI4: each minute's ID from 25 s); off,
+    /// no CW is read.
     cw: bool,
     /// Mode family; `period` and `submode` are the Q65 ones, `jsub` the JT4 / JT65 submode (each
     /// is kept while another family is in use).
@@ -2229,6 +2232,38 @@ impl ModeSel {
             60
         }
     }
+    /// Seconds captured from the boundary, so the decode starts as soon as the signal can have
+    /// ended: Q65 to 2 s before the period ends; JT4 and JT65 (about 47 s from 1 s after the
+    /// minute) 51 s, keeping DT up to about +3 s whole (EME delay is 2.5 s); PI4 58 s, for its
+    /// CW ID from 25 s.
+    fn cap_secs(&self) -> u32 {
+        match self.fam {
+            Family::Q65 => self.period - 2,
+            Family::Jt4 | Family::Jt65 => JT_CAP_S,
+            Family::Pi4 => 58,
+        }
+    }
+}
+
+/// JT4 / JT65 capture length, s.
+const JT_CAP_S: u32 = 51;
+/// PI4: the CW ID is read from here (s from the minute; the PI4 frame ends at 24.33 s and the ID
+/// starts at 25 s).
+const PI4_CW_FROM_S: f32 = 24.8;
+
+/// A capture from sample `from` on (the PI4 beacon's CW ID).
+struct Skip<'a, S: SampleSource> {
+    src: &'a S,
+    from: usize,
+}
+
+impl<S: SampleSource> SampleSource for Skip<'_, S> {
+    fn len(&self) -> usize {
+        self.src.len().saturating_sub(self.from)
+    }
+    fn read_block(&self, start: usize, out: &mut [f32]) -> usize {
+        self.src.read_block(self.from + start, out)
+    }
 }
 
 fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
@@ -2243,7 +2278,7 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
         if st.auto { "on" } else { "off" },
         if st.expect.is_empty() { String::from("-") } else { st.expect.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(" / ") }
     ));
-    b.print(&format!("  CW ID in alternate periods: {}", if st.cw { "on" } else { "off" }));
+    b.print(&format!("  CW ID: {}", if st.cw { "on" } else { "off (no CW read)" }));
     b.print(&format!(
         "  clock rate kept in flash: {}",
         st.ppm.map_or(String::from("none yet (measured from two syncs a minute or more apart)"), |p| format!("{:+.2} ppm", p))
@@ -2258,7 +2293,7 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
     b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
     b.print("  i  status    d  send the last capture    l  level meter    a0/a1/a2  input GPIO26/27/28");
-    b.print("  w1/w0 CW ID in alternate periods on/off    z  set the clock to 00:00:00 by hand");
+    b.print("  w1/w0 CW ID on/off (all CW reading)    z  set the clock to 00:00:00 by hand");
     b.print("  r     turn the display picture upside down    (the touch screen's Menu button does most of this too)");
     if let Some(f) = last_fault() {
         b.print(&f);
@@ -2446,25 +2481,20 @@ fn print_jt(b: &mut Board, st: &Settings, d: &Done, r: Option<&q65bench::modes::
     }
 }
 
-/// The line for a CW ID period.
-fn print_cw(b: &mut Board, d: &Done, r: Option<&q65bench::cw::CwResult>, ms: u32) {
+/// The line for a CW ID read (none is printed when nothing reads as Morse).
+fn print_cw(b: &mut Board, d: &Done, x: &q65bench::cw::CwResult, ms: u32) {
     let mut s = String::from("RX ");
     let _ = hms(d.utc_s * 1_000_000, &mut s);
     s.truncate(s.len() - 4);
     s.push_str(" CW  ");
-    match r {
-        Some(x) => {
-            let _ = write!(s, "{}  {:.0} Hz", x.text, x.mark_hz);
-            match x.space_hz {
-                Some(f) => {
-                    let _ = write!(s, "  shift {:+.0} Hz", f - x.mark_hz);
-                }
-                None => s.push_str("  on-off"),
-            }
-            let _ = write!(s, "  {:.0} wpm  snr {:.1} dB", x.wpm, x.snr_db);
+    let _ = write!(s, "{}  {:.0} Hz", x.text, x.mark_hz);
+    match x.space_hz {
+        Some(f) => {
+            let _ = write!(s, "  shift {:+.0} Hz", f - x.mark_hz);
         }
-        None => s.push_str("no decode"),
+        None => s.push_str("  on-off"),
     }
+    let _ = write!(s, "  {:.0} wpm  snr {:.1} dB", x.wpm, x.snr_db);
     let _ = write!(s, "  [{:.1} s]", ms as f32 / 1000.0);
     if d.lost > 0 || d.late > 0 {
         let _ = write!(s, "  AUDIO GAPS: lost {} ms, late {}", d.lost / 16, d.late);
@@ -2473,12 +2503,10 @@ fn print_cw(b: &mut Board, d: &Done, r: Option<&q65bench::cw::CwResult>, ms: u32
         let _ = write!(s, "  clipped {}", d.clipped);
     }
     b.print(&s);
-    if let Some(x) = r {
-        let mut tm = String::new();
-        let _ = hms(d.utc_s * 1_000_000, &mut tm);
-        tm.truncate(8);
-        b.screen.add(format!("{} {:<22.22} {:>4.0} {:>5} {:>3.0}", tm, x.text, x.mark_hz, "CW", x.snr_db), Rgb565::CYAN);
-    }
+    let mut tm = String::new();
+    let _ = hms(d.utc_s * 1_000_000, &mut tm);
+    tm.truncate(8);
+    b.screen.add(format!("{} {:<22.22} {:>4.0} {:>5} {:>3.0}", tm, x.text, x.mark_hz, "CW", x.snr_db), Rgb565::CYAN);
 }
 
 #[hal::entry]
@@ -2579,6 +2607,7 @@ fn main() -> ! {
             period: 0,
             state: RecState::Idle,
             owed: 0,
+            cap_s: 28,
             end_pending: None,
             late: 0,
             clipped: 0,
@@ -2657,8 +2686,9 @@ fn main() -> ! {
     let mut said_waiting = false;
     let mut metering = false;
     let mut last: Option<Done> = None;
-    // CW ID periods: those of this parity (period number = unix s / period); set from each Q65
-    // decode to the other parity, so the period after a Q65 one is read as Morse
+    // CW ID periods: those of this parity (period number = unix s / period); set from each decode
+    // to the other parity, so the period after a decode is read as Morse.  A CW period with no
+    // Morse is decoded in the mode too, so a decode there moves the CW periods to the other parity.
     let mut cw_parity: i64 = 1;
     let mut line = String::new();
     let mut was_open = false;
@@ -2721,8 +2751,11 @@ fn main() -> ! {
         // ---- auto start: as soon as the card and the clock are ready ----
         if st.auto && !running && sd().is_some() {
             if with_rx(|r| r.clock.is_synced()) {
-                let p = st.cap_period();
-                with_rx(|r| r.period = p);
+                let (p, c) = (st.cap_period(), st.sel().cap_secs());
+                with_rx(|r| {
+                    r.period = p;
+                    r.cap_s = c;
+                });
                 running = true;
                 b.print(&format!("-- auto start: decoding every {} period", st.mode()));
             } else if !said_waiting {
@@ -2736,26 +2769,41 @@ fn main() -> ! {
             wr().busy = Some(d.slot);
             led(true);
             b.screen.set_decoding(true);
-            if st.cw && (d.utc_s / d.period as i64) % 2 == cw_parity {
+            // (PI4: the CW ID is read every minute instead, after the PI4 frame)
+            if st.cw && st.fam != Family::Pi4 && (d.utc_s / d.period as i64) % 2 == cw_parity {
                 let t0 = timer_us();
                 let src = SdPcm::new(d.slot * SLOT_BYTES, d.bytes as usize / 2);
                 let r = q65bench::cw::decode(&src);
                 let ms = ((timer_us() - t0) / 1000) as u32;
-                wr().busy = None;
-                led(false);
-                b.screen.set_decoding(false);
-                print_cw(&mut b, &d, r.as_ref(), ms);
-                last = Some(d);
-                continue;
+                if let Some(x) = &r {
+                    print_cw(&mut b, &d, x, ms);
+                    wr().busy = None;
+                    led(false);
+                    b.screen.set_decoding(false);
+                    last = Some(d);
+                    continue;
+                }
+                // no Morse: decoded in the mode as well, so a beacon that sends its ID in the other
+                // periods (odd or even) is decoded once and the CW periods move to suit it
             }
             if st.fam != Family::Q65 {
                 let src = SdPcm::new(d.slot * SLOT_BYTES, d.bytes as usize / 2);
                 // a capture of another length: the mode changed while it was made
                 let r = (d.period == 60).then(|| q65bench::modes::decode(&mut b, &src, st.fam, st.sel().sub(), st.fmin, st.fmax));
+                // PI4 with CW ID on: the beacon's CW ID, from 25 s in the same minute (the slot
+                // still kept)
+                let cw = (st.cw && st.fam == Family::Pi4 && d.period == 60).then(|| {
+                    let t0 = timer_us();
+                    let r = q65bench::cw::decode(&Skip { src: &src, from: (PI4_CW_FROM_S * FS_OUT as f32) as usize });
+                    (r, ((timer_us() - t0) / 1000) as u32)
+                });
                 wr().busy = None;
                 led(false);
                 b.screen.set_decoding(false);
                 print_jt(&mut b, &st, &d, r.as_ref());
+                if let Some((Some(x), ms)) = &cw {
+                    print_cw(&mut b, &d, x, *ms);
+                }
                 if r.is_some_and(|r| !r.decodes.is_empty()) {
                     cw_parity = (d.utc_s / d.period as i64 + 1) % 2;
                 }
@@ -2957,8 +3005,11 @@ fn main() -> ! {
                     said_waiting = true;
                     b.print("-- auto start on; waiting for the time (GPS fix with PPS, or q65time.ps1 -Sync)");
                 } else {
-                    let p = st.cap_period();
-                    with_rx(|r| r.period = p);
+                    let (p, c) = (st.cap_period(), st.sel().cap_secs());
+                    with_rx(|r| {
+                        r.period = p;
+                        r.cap_s = c;
+                    });
                     running = true;
                     b.print(&format!("-- decoding every {} period; auto start on", st.mode()));
                 }
@@ -2985,12 +3036,13 @@ fn main() -> ! {
                             Family::Pi4 => {}
                             _ => st.jsub = sub,
                         }
-                        let p = st.cap_period();
+                        let (p, c) = (st.cap_period(), st.sel().cap_secs());
                         changed = true;
                         if running {
                             // from the next boundary of the new period
                             with_rx(|r| {
                                 r.period = p;
+                                r.cap_s = c;
                                 if matches!(r.state, RecState::Armed { .. }) {
                                     r.state = RecState::Idle;
                                 }
@@ -3096,8 +3148,8 @@ fn main() -> ! {
                 };
                 changed = true;
                 b.print(&format!(
-                    "-- CW ID in alternate periods {}",
-                    if st.cw { "on: the period after a decode is read as Morse" } else { "off" }
+                    "-- CW ID {}",
+                    if st.cw { "on: the period after a decode is read as Morse (PI4: each minute's ID from 25 s)" } else { "off: no CW is read" }
                 ));
             } else if cmd == "r" {
                 st.rot = if st.rot == 3 { 1 } else { 3 };

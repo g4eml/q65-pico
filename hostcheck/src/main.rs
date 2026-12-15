@@ -220,11 +220,14 @@ fn rx_files(args: &[String]) {
 /// this many dB below the capture's rms (repeatable: a fixed seed), to try weaker signals.
 fn cw_files(args: &[String]) {
     let mut noise_db: Option<f32> = None;
+    let mut from_s = 0f32;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--noise" => { i += 1; noise_db = Some(args[i].parse().expect("--noise <dB>")); }
+            // read from this many seconds in (a PI4 beacon's ID: --from 24.8, as the receiver does)
+            "--from" => { i += 1; from_s = args[i].parse().expect("--from <s>"); }
             f => files.push(f.to_string()),
         }
         i += 1;
@@ -232,6 +235,8 @@ fn cw_files(args: &[String]) {
     let mut decoded = 0;
     for f in &files {
         let mut pcm = if f.ends_with(".pcm") { std::fs::read(f).unwrap_or_else(|e| panic!("{f}: {e}")) } else { read_wav_8k(f) };
+        let skip = ((from_s * 8000.0) as usize * 2).min(pcm.len());
+        pcm.drain(..skip);
         if let Some(db) = noise_db {
             let n = pcm.len() / 2;
             let get = |b: &[u8], k: usize| i16::from_le_bytes([b[2 * k], b[2 * k + 1]]) as f32;

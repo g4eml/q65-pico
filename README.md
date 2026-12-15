@@ -233,8 +233,7 @@ off.
 
 ### JT4, JT65 and PI4
 
-The receiver also decodes three one-minute beacon and EME modes from the same captures (58 s from
-the minute): `mJT4A` … `mJT4G`, `mJT65A` … `mJT65C`, `mPI4` (or Menu → Settings → Mode; `m30B` and
+The receiver also decodes three one-minute beacon and EME modes: `mJT4A` … `mJT4G`, `mJT65A` … `mJT65C`, `mPI4` (or Menu → Settings → Mode; `m30B` and
 the like go back to Q65, which keeps its own period and submode). The decoders are in
 `decoder/jtmodes` (see [`decoder/README.md`](decoder/README.md)) and are driven by
 `bench/src/modes.rs`:
@@ -250,12 +249,22 @@ the like go back to Q65, which keeps its own period and submode). The decoders a
   73) and the OOO report are not decoded. A word made of one repeated symbol (a steady carrier, as
   in a PI4 beacon's minute) is a Reed-Solomon codeword and is refused.
 
+JT4 and JT65 send for about 47 s from 1 s after the minute, so their captures are 51 s long (the
+signal whole up to DT +2.9 s for JT4, +3.2 s for JT65; EME delay is 2.5 s) and the decode starts
+7 s sooner than with the 58 s a Q65-60 capture takes. On the PC, JT4G and JT65B at −15 and −21 dB
+decode from 51 s captures at every DT tried from 0 to +4 s.
+
+PI4 captures are 58 s: after the PI4 frame (to 24.33 s) a PI4 beacon sends its CW ID from 25 s,
+then a carrier to 59.5 s. With CW ID on (`w1`), every PI4 minute the receiver reads the CW from
+24.8 s on, after the PI4 decode, and prints a `CW` line when it reads, as for CW ID periods (below); with it
+off (`w0`) no CW is read in any mode.
+
 The decoders read the audio from the card in short pieces and keep their work in a 160 KiB area of
 the heap (about 165 KB in all, measured on the PC); a smaller area only means more passes over the
 audio. The search range (`f…`) is for the lowest tone (JT65: the sync tone). DT is from the TX
 start: 1 s after the minute for JT4 and JT65 (WSJT-X), on the minute for PI4. Each decode is a line
 (several can come from one minute), and the screen lists them in green as for Q65; AP messages apply
-to Q65 only. CW ID (`w1`) works the same way: the minute after a decode is read as Morse.
+to Q65 only. In JT4 and JT65, CW ID (`w1`) works as for Q65: the minute after a decode is read as Morse.
 
 ```
 RX 17:49:00 JT4G  GB3MHZ JO02  986 Hz  dt 1.02 s  snr -5.7 dB  [15.1 s]
@@ -274,8 +283,10 @@ captures.
 
 Beacons such as GB3MHZ send their callsign and locator in Morse by frequency shift in the periods
 between their Q65 ones. With CW ID on (`w1`, or the Settings page's CW ID button; kept in flash),
-the period after each Q65 decode is read as Morse instead of Q65 (until the first Q65 decode, the
-odd periods: :30 for 30 s periods):
+the period after each decode is read as Morse (until the first decode, the odd periods: :30 for
+30 s periods, odd minutes for 60 s). A CW period that gives no Morse is then decoded in the mode as
+well (no `CW` line is printed when nothing reads as Morse), so for a beacon that sends its ID in the other
+periods the first decode moves the CW periods to suit it, odd or even:
 
 ```
 RX 22:53:30 CW  GB3MHZ JO01CG  1063 Hz  shift -400 Hz  20 wpm  snr 18.5 dB  [1.8 s]
@@ -285,9 +296,13 @@ Nothing is set per beacon (`bench/src/cw.rs`): the strongest tone in 200-3500 Hz
 period's average spectrum, and the strongest other tone within 1 kHz of it (if 5 dB clear of the
 noise) as the other half of the shift; either polarity, and on-off keying with no second tone, are
 tried. Every 10 ms each tone's level over 20 ms, scaled to its own key-on level (the simulator's
-key-up tone is 10 dB weaker), decides key down or up, with 0, 30 or 50 ms of smoothing; the dot
+key-up tone is 10 dB weaker), decides key down or up, with 0, 30 or 50 ms of smoothing: with FSK
+the stronger tone, if it is within 7 dB of its key-on level (else key up, as before and after a
+keyed carrier); with on-off keying, above the geometric mean of the quiet and loud levels found by
+a two-way split of the levels (so a long carrier after the ID, as a PI4 beacon sends, does not
+move it); the dot
 length comes from a two-way split of the mark lengths (5 to 60 wpm), and the Morse table gives the
-text. A reading counts only if the marks and gaps fit 1 / 3 / 7 dots (mean error at most 25%), the
+text (a gap of 4.5 dots or more ends a word: 7 in the standard, 5 in a PI4 ID). A reading counts only if the marks and gaps fit 1 / 3 / 7 dots (mean error at most 25%), the
 tones are keyed (FSK: one of them present in 80% of frames; on-off: 6 dB between key down and up),
 at most a quarter of the characters are unknown, there are three different characters and E and T
 (what random keying reads as) are under half of them.
@@ -299,6 +314,13 @@ gives a CW reading, with or without added noise (Q65 periods read as on-off keyi
 give mostly E and T). On the Pico a CW period takes 1.8 s (the failed Q65 decode it replaces took
 about 14 s). The SNR is the key-down tone's power against the noise in 2500 Hz, not the same
 measure as the Q65 SNR.
+
+PI4 beacon IDs (`hostcheck cw --from 24.8` on whole PI4 minutes made with icap-sdk's PI4 encoder,
+12 wpm at tone 0 + 117 Hz, on-off and 250 Hz FSK, four noise seeds each, SNR as that encoder's test
+signals count it): read from 0 dB down to about −8 dB, nothing at −10 dB; a stray `E` or `I` now and
+then before the call at −5 to −8 dB. After the changes for PI4 (15 Dec 2026), the GB3MHZ captures
+still read, now with 1 dB more noise, and none of the 41 other captures, nor 36 JT4 / JT65 / PI4
+test captures without CW, gives a reading.
 
 ### GPS
 
@@ -394,7 +416,7 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses, and `jtmodes` (the JT4, JT65 and PI4 decoders); [`decoder/README.md`](decoder/README.md) says where they come from |
 | `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser, `cw.rs` the CW ID decoder, `modes.rs` the JT4 / JT65 / PI4 modes |
 | `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver, `src/touch.rs` the XPT2046 touch driver |
-| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `cw` reads CW IDs (WAV or raw `.pcm`, `--noise` dB); `gps` tests the NMEA parser; `jt` decodes JT4 / JT65 / PI4 files, `modes` checks those decoders |
+| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `cw` reads CW IDs (WAV or raw `.pcm`, `--noise` dB, `--from` s); `gps` tests the NMEA parser; `jt` decodes JT4 / JT65 / PI4 files, `modes` checks those decoders |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
 | `tools/q65capture.ps1` | Windows script: records Q65 periods from the capture firmware as WAV files |
