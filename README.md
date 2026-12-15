@@ -5,7 +5,8 @@ The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (
 
 - `q65bench.uf2`: how long decodes take, on captures stored in flash (below);
 - `q65capture.uf2`: audio from the ADC, sent to the PC as WAV files ([Audio capture](#audio-capture-q65captureuf2));
-- `q65rx.uf2`: the receiver: captures every period to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2)).
+- `q65rx.uf2`: the receiver: captures every period to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2));
+  besides Q65 it decodes JT4, JT65 and PI4 ([JT4, JT65 and PI4](#jt4-jt65-and-pi4)).
 
 ## Quick start (the receiver)
 
@@ -29,9 +30,9 @@ The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (
 5. **Set it up**, from the touch screen or a serial terminal (it starts by itself once it has the
    time):
    - touch screen: the first touch starts the touch calibration (three crosses); then use Menu →
-     Settings: period and submode, CW ID, AP messages;
-   - serial terminal: Enter shows the menu; for example `m30B`, `xCQ GB3MHZ JO02` (an AP
-     message), `w1` (CW ID).
+     Settings: mode (Q65, JT4, JT65, PI4), period and submode, CW ID, AP messages;
+   - serial terminal: Enter shows the menu; for example `m30B` (or `mJT4G`, `mJT65B`, `mPI4`),
+     `xCQ GB3MHZ JO02` (an AP message), `w1` (CW ID).
 
    Or run `q65rx.ps1 -Port COMn -Mode 30B -Expect "CQ GB3MHZ JO02"` to do both of the last two steps
    and log the decodes.
@@ -230,6 +231,45 @@ and it has the time: there is no battery clock, so that is the GPS's first sync 
 or the first sync from the PC (`q65time.ps1 -Sync` is enough). `h` stops it and turns the auto start
 off.
 
+### JT4, JT65 and PI4
+
+The receiver also decodes three one-minute beacon and EME modes from the same captures (58 s from
+the minute): `mJT4A` … `mJT4G`, `mJT65A` … `mJT65C`, `mPI4` (or Menu → Settings → Mode; `m30B` and
+the like go back to Q65, which keeps its own period and submode). The decoders are in
+`decoder/jtmodes` (see [`decoder/README.md`](decoder/README.md)) and are driven by
+`bench/src/modes.rs`:
+
+- **JT4** (A–G) and **PI4**: ports of the IC-705 / IC-9700 JT4 and PI4 apps' C decoders (icap-sdk
+  `apps/jt4`, `apps/pi4`), operation for operation, so they give the same decodes: on the PC, 48
+  synthetic captures (JT4A–G and PI4, −26 to −12 dB, DT and frequency offsets, noise only) decode
+  identically with the C and the Rust, with work areas of 240 and 120 KiB. JT4 is decoded with the
+  Fano decoder (no deep search), down to about −23 dB in 2500 Hz; PI4 to about −21 dB.
+- **JT65** (A–C): written in the same style (the sync tone found by a streamed correlation, then a
+  finer search in time and frequency), with the Reed-Solomon decoder of `mfsk-core` and WSJT-X's
+  stochastic Chase decoding of the soft symbols, down to about −23 dB. Shorthand messages (RO, RRR,
+  73) and the OOO report are not decoded. A word made of one repeated symbol (a steady carrier, as
+  in a PI4 beacon's minute) is a Reed-Solomon codeword and is refused.
+
+The decoders read the audio from the card in short pieces and keep their work in a 160 KiB area of
+the heap (about 165 KB in all, measured on the PC); a smaller area only means more passes over the
+audio. The search range (`f…`) is for the lowest tone (JT65: the sync tone). DT is from the TX
+start: 1 s after the minute for JT4 and JT65 (WSJT-X), on the minute for PI4. Each decode is a line
+(several can come from one minute), and the screen lists them in green as for Q65; AP messages apply
+to Q65 only. CW ID (`w1`) works the same way: the minute after a decode is read as Morse.
+
+```
+RX 17:49:00 JT4G  GB3MHZ JO02  986 Hz  dt 1.02 s  snr -5.7 dB  [15.1 s]
+RX 17:50:00 JT4G  no decode  [12.4 s]
+```
+
+Test (15 Dec 2026, the GB3MHZ signal into GPIO28 as before): its JT4G minute decoded (above). With
+nothing to decode, a minute took 12 to 28 s (JT4G), 14 to 31 s (JT65B) and 9 s (PI4), well inside
+the minute; no audio gaps, no missed decodes, stack peak 38 KB.
+
+`hostcheck modes` runs the PC checks (synthetic signals in each mode decoded, noise and the other
+modes giving nothing, the heap each takes); `hostcheck jt --mode JT4G files.wav|.pcm` decodes
+captures.
+
 ### CW ID
 
 Beacons such as GB3MHZ send their callsign and locator in Morse by frequency shift in the periods
@@ -301,7 +341,8 @@ also during a decode: about 2% of the decode time (304 ms in a 13.5 s decode).
 Touch (XPT2046, `firmware/src/touch.rs`, the filtering of the board's C++ `Touch_XPT2046_Filtered`:
 7 samples, medians, a pressure threshold, 50 ms hold) is read every 30 ms, about 0.2 ms each time,
 at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; the selected buttons
-green): period 15 / 30 / 60 s, submode A to E, CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), AP messages (the
+green): mode Q65 / JT4 / JT65 / PI4, period 15 / 30 / 60 s (Q65 only), submode (A to E for Q65,
+A to G for JT4, A to C for JT65, none for PI4), CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), AP messages (the
 AP messages page, above), and Back. The buttons send
 the serial commands (`m30B`, `w1`, `r`, `e…`, `x…`), so the settings are saved the same way; a change during a decode shows
 at once and applies after the decode. The input is not on the screen (GPIO28 unless changed by
@@ -349,10 +390,10 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 
 | Path | What |
 |---|---|
-| `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses; [`decoder/README.md`](decoder/README.md) says where they come from |
-| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser, `cw.rs` the CW ID decoder |
+| `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses, and `jtmodes` (the JT4, JT65 and PI4 decoders); [`decoder/README.md`](decoder/README.md) says where they come from |
+| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser, `cw.rs` the CW ID decoder, `modes.rs` the JT4 / JT65 / PI4 modes |
 | `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver, `src/touch.rs` the XPT2046 touch driver |
-| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `cw` reads CW IDs (WAV or raw `.pcm`, `--noise` dB); `gps` tests the NMEA parser |
+| `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `cw` reads CW IDs (WAV or raw `.pcm`, `--noise` dB); `gps` tests the NMEA parser; `jt` decodes JT4 / JT65 / PI4 files, `modes` checks those decoders |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
 | `tools/q65capture.ps1` | Windows script: records Q65 periods from the capture firmware as WAV files |

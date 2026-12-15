@@ -1,0 +1,17 @@
+# JT4, JT65 and PI4 decoders for the receiver: no_std, the audio streamed from a SampleSource as the
+# Q65 decoder reads it (from the SD card on the Pico), with a fixed work area.  See README.md.
+[package]
+name = "jtmodes"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "jtmodes"
+path = "src/lib.rs"
+
+[dependencies]
+# SampleSource (the audio) from the Q65 decoder; RS(63,12) for JT65 from mfsk-core
+q65beacon = { path = "../q65beacon" }
+mfsk-core = { path = "../mfsk-core", default-features = false, features = ["alloc"] }
+libm = "0.2"

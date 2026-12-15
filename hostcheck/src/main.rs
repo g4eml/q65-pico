@@ -45,6 +45,8 @@ fn main() {
         Some("gps") => gps_test(),
         Some("cw") => cw_files(&args[2..]),
         Some("msg") => msg_test(&args[2..]),
+        Some("jt") => jt_files(&args[2..]),
+        Some("modes") => modes_test(),
         _ => bench(args.iter().any(|a| a == "-v")),
     }
 }
@@ -290,6 +292,135 @@ fn gps_test() {
     check("checksum_ok on GGA", checksum_ok(b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47"));
     check("no time refused", parse_rmc(b"$GPRMC,,V,,,,,,,,,,N*53").is_none());
     check("days_from_civil(2026,12,13)", days_from_civil(2026, 12, 13) * 86_400 == 1_797_120_000);
+    println!("== {}", if ok { "all ok" } else { "FAILURES" });
+}
+
+/// `hostcheck jt --mode JT4G|JT65B|PI4 [--fmin Hz] [--fmax Hz] files...`: the receiver's JT4 /
+/// JT65 / PI4 decode (`q65bench::modes::decode`) on 8 kHz WAV or raw s16 `.pcm` files that start
+/// on the minute, with the heap it took.
+fn jt_files(args: &[String]) {
+    use q65bench::modes;
+    let (mut fam, mut sub) = (modes::Family::Jt4, 6u8);
+    let (mut fmin, mut fmax) = (600.0f32, 1800.0f32);
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                i += 1;
+                let m = modes::parse_mode(&args[i]).filter(|m| m.0 != modes::Family::Q65).expect("--mode JT4A..G, JT65A..C or PI4");
+                (fam, sub) = (m.0, m.2);
+            }
+            "--fmin" => { i += 1; fmin = args[i].parse().unwrap(); }
+            "--fmax" => { i += 1; fmax = args[i].parse().unwrap(); }
+            f => files.push(f.to_string()),
+        }
+        i += 1;
+    }
+    let mut decoded = 0;
+    for f in &files {
+        let pcm = if f.ends_with(".pcm") { std::fs::read(f).unwrap_or_else(|e| panic!("{f}: {e}")) } else { read_wav_8k(f) };
+        let src = q65bench::PcmI16::new(Box::leak(pcm.into_boxed_slice()));
+        let mut p = Pc(Instant::now());
+        PEAK.store(CUR.load(Ordering::Relaxed), Ordering::Relaxed);
+        let base = CUR.load(Ordering::Relaxed);
+        let r = modes::decode(&mut p, &src, fam, sub, fmin, fmax);
+        let heap = PEAK.load(Ordering::Relaxed) - base;
+        let name = f.rsplit('/').next().unwrap_or(f);
+        if r.decodes.is_empty() {
+            println!("{name}: {} no decode  [{} ms, heap {:.1} KB]", modes::mode_name(fam, 60, sub), r.ms, heap as f32 / 1000.0);
+        }
+        for d in &r.decodes {
+            println!("{name}: {} {}  {:.1} Hz  dt {:+.2} s  snr {:.1} dB  q {}  [{} ms, heap {:.1} KB]", modes::mode_name(fam, 60, sub), d.text, d.freq_hz, d.dt_s, d.snr_db, d.quality, r.ms, heap as f32 / 1000.0);
+        }
+        decoded += !r.decodes.is_empty() as usize;
+    }
+    println!("== {} of {} decoded", decoded, files.len());
+}
+
+/// Self-test of the JT4 / JT65 / PI4 receive path: test signals made with the decoders' own
+/// encoders, in Gaussian noise at a given S/N in 2500 Hz, quantised to s16 as the capture is, and
+/// decoded by `q65bench::modes::decode` with the receiver's work area; plus noise alone and other
+/// modes' signals, which must give nothing.  Prints the heap each decode took.
+fn modes_test() {
+    use q65bench::modes::{self, Family};
+    let mut ok = true;
+    let mut check = |what: String, good: bool| {
+        println!("   {} {}", if good { "ok  " } else { "FAIL" }, what);
+        ok &= good;
+    };
+    // mode names
+    for (s, want) in [("30b", Some((Family::Q65, 30, 1))), ("Q65-60E", Some((Family::Q65, 60, 4))), ("jt4g", Some((Family::Jt4, 60, 6))),
+        ("JT65C", Some((Family::Jt65, 60, 2))), ("PI4", Some((Family::Pi4, 60, 0))), ("JT4H", None), ("JT65D", None), ("45A", None), ("Q65-30F", None)] {
+        check(format!("mode {s:?} -> {:?}", modes::parse_mode(s)), modes::parse_mode(s) == want);
+    }
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut capture = |sig: Option<Vec<f32>>, snr: f64| -> &'static [u8] {
+        let n = 58 * 8000;
+        let amp = 0.3f64;
+        let sd = (amp * amp / 2.0 / 10f64.powf(snr / 10.0) * 4000.0 / 2500.0).sqrt();
+        let mut b = Vec::with_capacity(2 * n);
+        for k in 0..n {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            let u1 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            let u2 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+            let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+            let v = sig.as_ref().map_or(0.0, |s| s[k] as f64) + sd * g;
+            b.extend_from_slice(&((v * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+        }
+        Box::leak(b.into_boxed_slice())
+    };
+    let run = |fam: Family, sub: u8, pcm: &'static [u8]| -> (Vec<modes::Decode>, u32, usize) {
+        let src = q65bench::PcmI16::new(pcm);
+        let mut p = Pc(Instant::now());
+        let base = CUR.load(Ordering::Relaxed);
+        PEAK.store(base, Ordering::Relaxed);
+        let r = modes::decode(&mut p, &src, fam, sub, 600.0, 1800.0);
+        (r.decodes, r.ms, PEAK.load(Ordering::Relaxed) - base)
+    };
+    // (mode, message, tone 0 Hz, dt s, S/N dB)
+    let cases: &[(&str, &str, f64, f64, f64)] = &[
+        ("JT4A", "CQ G4EML IO91", 1000.0, 0.2, -15.0),
+        ("JT4A", "G4EML OZ7IGY -15", 1500.0, -0.4, -21.0),
+        ("JT4D", "OZ7IGY JO55", 820.0, 1.5, -18.0),
+        ("JT4F", "GB3MHZ G4EML R-12", 700.0, 0.0, -20.0),
+        ("JT4G", "CQ GB3MHZ JO02", 1100.0, 2.5, -12.0),
+        ("JT4G", "GB3MHZ JO02", 900.0, 0.3, -22.0),
+        ("JT65A", "CQ G4EML IO91", 1200.0, 0.0, -14.0),
+        ("JT65A", "G4EML PA0JEM -21", 650.0, 0.6, -22.0),
+        ("JT65B", "PA0JEM G4EML R-19", 1400.0, -0.5, -20.0),
+        ("JT65C", "G4EML PA0JEM 73", 900.0, 3.0, -21.0),
+        ("JT65C", "CQ DX G4EML", 1000.0, 0.1, -16.0),
+        ("PI4", "OZ7IGY", 682.8125, 0.0, -12.0),
+        ("PI4", "GB3MHZ", 1000.0, 0.4, -19.0),
+        ("PI4", "OZ2M/P", 700.0, -0.3, -17.0),
+    ];
+    for &(m, msg, f0, dt, snr) in cases {
+        let (fam, _, sub) = modes::parse_mode(m).unwrap();
+        let sig = modes::synth(fam, sub, msg, f0, dt, 0.3, 58.0).unwrap_or_else(|| panic!("{msg}: cannot be sent in {m}"));
+        let (d, ms, heap) = run(fam, sub, capture(Some(sig), snr));
+        let got = d.first();
+        let good = d.len() == 1 && got.is_some_and(|g| g.text == msg && (g.dt_s as f64 - dt).abs() < 0.1 && (g.freq_hz as f64 - f0).abs() < 2.0);
+        check(format!("{m:<6} {snr:>4} dB  {msg:<20} -> {}  [{ms} ms, heap {:.1} KB]",
+            got.map_or(String::from("no decode"), |g| format!("{}  {:.1} Hz  dt {:+.2}  snr {:.1}", g.text, g.freq_hz, g.dt_s, g.snr_db)), heap as f32 / 1000.0), good);
+    }
+    // nothing from noise, or from other modes' signals
+    let others: &[(&str, Option<(&str, &str, f64)>)] = &[
+        ("JT4A", None), ("JT4G", None), ("JT65A", None), ("JT65C", None), ("PI4", None),
+        ("JT65A", Some(("PI4", "OZ7IGY", 682.8125))), ("JT65B", Some(("JT4G", "CQ GB3MHZ JO02", 900.0))),
+        ("PI4", Some(("JT65A", "CQ G4EML IO91", 1000.0))), ("JT4G", Some(("JT65B", "CQ G4EML IO91", 1000.0))),
+    ];
+    for &(m, sig) in others {
+        let (fam, _, sub) = modes::parse_mode(m).unwrap();
+        let s = sig.map(|(sm, msg, f0)| {
+            let (sf, _, ss) = modes::parse_mode(sm).unwrap();
+            modes::synth(sf, ss, msg, f0, 0.0, 0.3, 58.0).unwrap()
+        });
+        let (d, ms, heap) = run(fam, sub, capture(s, -10.0));
+        check(format!("{m:<6} on {:<22} -> {}  [{ms} ms, heap {:.1} KB]", sig.map_or(String::from("noise"), |s| format!("{} at -10 dB", s.0)),
+            d.first().map_or(String::from("nothing"), |g| g.text.clone()), heap as f32 / 1000.0), d.is_empty());
+    }
     println!("== {}", if ok { "all ok" } else { "FAILURES" });
 }
 

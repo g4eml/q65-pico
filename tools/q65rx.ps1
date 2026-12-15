@@ -16,7 +16,7 @@
 
 .PARAMETER Port      The Pico's COM port.
 .PARAMETER Adc       ADC input: 0 = GPIO26 (pin 31), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34, the default).
-.PARAMETER Mode      Period and submode, e.g. 30B, 60D, 15C.
+.PARAMETER Mode      Q65 period and submode, e.g. 30B, 60D, 15C; or JT4A..JT4G, JT65A..JT65C, PI4.
 .PARAMETER FMin      Lowest frequency searched, Hz.
 .PARAMETER FMax      Highest frequency searched, Hz.
 .PARAMETER Expect    Up to three AP (a priori) messages (tried when the blind decode fails).
@@ -28,7 +28,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Port,
     [ValidateRange(0, 2)][int]$Adc = 2,
-    [ValidatePattern('^(15|30|60)[A-Ea-e]$')][string]$Mode = "30B",
+    [ValidatePattern('^((15|30|60)[A-Ea-e]|[Jj][Tt]4[A-Ga-g]|[Jj][Tt]65[A-Ca-c]|[Pp][Ii]4)$')][string]$Mode = "30B",
     [int]$FMin = 600,
     [int]$FMax = 1800,
     [Alias("Ap")][string[]]$Expect = @(),
@@ -104,7 +104,7 @@ try {
     foreach ($e in $Expect) { Send-Cmd $sp "x$e" "-- AP" }
     Send-Cmd $sp "g" "-- decoding"
 
-    $period = [int]$Mode.Substring(0, 2)
+    $period = if ($Mode -match '^\d') { [int]$Mode.Substring(0, 2) } else { 60 }
     $sp.ReadTimeout = ($period * 2 + 30) * 1000   # capture, then the decode
     $n = 0
     while ($Count -eq 0 -or $n -lt $Count) {

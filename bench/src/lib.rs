@@ -13,6 +13,7 @@ pub mod clock;
 pub mod cw;
 pub mod dsp;
 pub mod gps;
+pub mod modes;
 
 pub use q65beacon::{Decoded, SampleSource, SpectraStore};
 

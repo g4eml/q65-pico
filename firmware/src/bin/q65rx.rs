@@ -7,7 +7,9 @@
 //! interrupt starts putting `period - 2` s of audio into a RAM queue; the main code moves the queue
 //! to a slot of `Q65AUDIO.PCM` on the SD card, and decodes each finished slot (`q65bench::decode_rx`,
 //! blind then the tone-rank match of the AP messages) while the next period is queued and
-//! written.  The decoder's spill store is `Q65SPEC.TMP` on the card, as on the radio.  Only the main
+//! written.  JT4, JT65 and PI4 (one-minute modes) are decoded from the same captures by
+//! `q65bench::modes` (the `jtmodes` decoders: audio read from the card, a 160 KiB work area).
+//! The decoder's spill store is `Q65SPEC.TMP` on the card, as on the radio.  Only the main
 //! code touches the card: it empties the queue between decoder steps and whenever the decoder calls
 //! back (every few ms, except during a belief-propagation run of about 1.9 s, which the 10 s queue
 //! covers along with the card's own write delays).
@@ -25,7 +27,8 @@
 //! next period and are saved at once.
 //!
 //! Commands (type them and press Enter):
-//!   m30B          mode: period 15 / 30 / 60 and submode A..E (default 30B)
+//!   m30B          mode: Q65 period 15 / 30 / 60 and submode A..E (default 30B); or JT4A..JT4G,
+//!                 JT65A..JT65C, PI4 (one-minute modes; AP messages are for Q65 only)
 //!   f600 1800     frequency search range, Hz (default 600 to 1800)
 //!   xCQ GB3MHZ JO02   use an AP message (up to 3; listed if new); x alone stops using them
 //!   e / e+MSG / eN / e-N   AP (a priori) messages kept in `EXPECT.TXT` on the card: list, add one (not
@@ -39,8 +42,8 @@
 //!   l             level meter once a second (Enter stops it)
 //!   aN            ADC input N: 0 = GPIO26 (pin 31), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34, the default)
 //!   r             turn the LCD picture upside down
-//!   w1 / w0 / w   CW ID in alternate periods on / off / toggle (the period after a Q65 decode is
-//!                 read as Morse instead of Q65; `q65bench::cw`)
+//!   w1 / w0 / w   CW ID in alternate periods on / off / toggle (the period after a decode is read
+//!                 as Morse instead; `q65bench::cw`)
 //!   cal R S X0 X1 Y0 Y1   touch calibration (sent by the screen's calibration page)
 //!   (s, t, i, d and the settings commands work while running; l stops with the next line)
 //!   Enter         the menu
@@ -78,6 +81,7 @@ use q65bench::clock::{hms, next_boundary, Clock as UtcClock};
 use q65bench::dsp::{to_s16, Decimator, Level, FS_IN, FS_OUT};
 use q65bench::gps::{checksum_ok, parse_rmc};
 use q65bench::{codeword, decode_rx, Platform, RxConfig};
+use q65bench::modes::{mode_name, parse_mode, Family};
 use q65bench::{SampleSource, SpectraStore};
 use embedded_graphics::mono_font::{ascii::FONT_10X20, MonoTextStyleBuilder};
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
@@ -1154,6 +1158,7 @@ const PPM_MAGIC: u32 = 0x4d50_5051; // "QPPM"
 const LCD_MAGIC: u32 = 0x4443_4c51; // "QLCD"
 const TCH_MAGIC: u32 = 0x4843_5451; // "QTCH"
 const CW_MAGIC: u32 = 0x4957_4351; // "QCWI"
+const MOD_MAGIC: u32 = 0x444f_4d51; // "QMOD"
 /// Save a newly measured clock rate when it differs from the kept one by more than this, ppm.
 const PPM_SAVE_STEP: f32 = 1.0;
 const MSG_MAX: usize = 39;
@@ -1198,7 +1203,7 @@ fn fnv1a(b: &[u8]) -> u32 {
 
 impl Settings {
     fn defaults() -> Self {
-        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 2, auto: true, ppm: None, rot: 1, cal: None, cw: false }
+        Settings { period: 30, submode: 1, fmin: 600.0, fmax: 1800.0, expect: Vec::new(), adc: 2, auto: true, ppm: None, rot: 1, cal: None, cw: false, fam: Family::Q65, jsub: 1 }
     }
     fn to_bytes(&self) -> [u8; SET_BYTES] {
         let mut b = [0xFFu8; SET_BYTES];
@@ -1249,6 +1254,11 @@ impl Settings {
         b[o + 4..o + 8].copy_from_slice(&(self.cw as u32).to_le_bytes());
         let crc = fnv1a(&b[o..o + 8]);
         b[o + 8..o + 12].copy_from_slice(&crc.to_le_bytes());
+        let o = end + 72;
+        b[o..o + 4].copy_from_slice(&MOD_MAGIC.to_le_bytes());
+        b[o + 4..o + 8].copy_from_slice(&(self.fam.code() | (self.jsub as u32) << 8).to_le_bytes());
+        let crc = fnv1a(&b[o..o + 8]);
+        b[o + 8..o + 12].copy_from_slice(&crc.to_le_bytes());
         b
     }
     /// The settings in flash, if there are valid ones.
@@ -1292,7 +1302,17 @@ impl Settings {
         });
         let o = end + 60;
         let cw = get(o) == CW_MAGIC && get(o + 8) == fnv1a(&b[o..o + 8]) && get(o + 4) == 1;
+        // the mode family (Q65 if the record is not there: settings from before JT4 / JT65 / PI4)
+        let o = end + 72;
+        let (fam, jsub) = if get(o) == MOD_MAGIC && get(o + 8) == fnv1a(&b[o..o + 8]) {
+            let v = get(o + 4);
+            (Family::from_code(v & 0xff).unwrap_or(Family::Q65), ((v >> 8) as u8).min(6))
+        } else {
+            (Family::Q65, 1)
+        };
         Some(Settings {
+            fam,
+            jsub,
             cw,
             cal,
             rot,
@@ -1413,6 +1433,7 @@ enum Page {
 enum Act {
     Menu,
     Back,
+    Fam(Family),
     Period(u32),
     Sub(u8),
     Flip,
@@ -1436,21 +1457,37 @@ enum Act {
 type Btn = (i32, i32, i32, i32, &'static str, Act);
 
 const MAIN_BTNS: [Btn; 1] = [(376, 0, 104, 44, "Menu", Act::Menu)];
-const SET_BTNS: [Btn; 13] = [
-    (376, 0, 104, 44, "Back", Act::Back),
-    (130, 64, 90, 48, "15 s", Act::Period(15)),
-    (230, 64, 90, 48, "30 s", Act::Period(30)),
-    (330, 64, 90, 48, "60 s", Act::Period(60)),
-    (130, 140, 60, 48, "A", Act::Sub(0)),
-    (200, 140, 60, 48, "B", Act::Sub(1)),
-    (270, 140, 60, 48, "C", Act::Sub(2)),
-    (340, 140, 60, 48, "D", Act::Sub(3)),
-    (410, 140, 60, 48, "E", Act::Sub(4)),
-    (10, 220, 90, 56, "CW ID", Act::Cw),
-    (110, 220, 80, 56, "Flip", Act::Flip),
-    (200, 220, 120, 56, "Calibrate", Act::Calibrate),
-    (330, 220, 140, 56, "AP messages", Act::Expect),
-];
+/// Settings page rows: mode, period (Q65 only), submode; the other buttons below them.
+const SET_MODE_Y: i32 = 54;
+const SET_PERIOD_Y: i32 = 110;
+const SET_SUB_Y: i32 = 166;
+const SET_ROW_H: i32 = 48;
+const SUB_LABELS: [&str; 7] = ["A", "B", "C", "D", "E", "F", "G"];
+
+/// The settings page's buttons for this mode (the submode row has as many as the family has).
+fn set_btns(sel: &ModeSel) -> Vec<Btn> {
+    let mut v: Vec<Btn> = Vec::new();
+    v.push((376, 0, 104, 44, "Back", Act::Back));
+    for (i, f) in Family::ALL.iter().enumerate() {
+        v.push((130 + i as i32 * 86, SET_MODE_Y, 80, SET_ROW_H, f.name(), Act::Fam(*f)));
+    }
+    if sel.fam == Family::Q65 {
+        v.push((130, SET_PERIOD_Y, 90, SET_ROW_H, "15 s", Act::Period(15)));
+        v.push((230, SET_PERIOD_Y, 90, SET_ROW_H, "30 s", Act::Period(30)));
+        v.push((330, SET_PERIOD_Y, 90, SET_ROW_H, "60 s", Act::Period(60)));
+    }
+    let n = sel.fam.submodes() as i32;
+    // 5 fit at 70 px apart, 7 at 49
+    let (w, pitch) = if n > 5 { (46, 49) } else { (60, 70) };
+    for i in 0..n {
+        v.push((130 + i * pitch, SET_SUB_Y, w, SET_ROW_H, SUB_LABELS[i as usize], Act::Sub(i as u8)));
+    }
+    v.push((10, 236, 90, 56, "CW ID", Act::Cw));
+    v.push((110, 236, 80, 56, "Flip", Act::Flip));
+    v.push((200, 236, 120, 56, "Calibrate", Act::Calibrate));
+    v.push((330, 236, 140, 56, "AP messages", Act::Expect));
+    v
+}
 const EXP_BTNS: [Btn; 5] = [
     (376, 0, 104, 44, "Back", Act::Back),
     (400, 52, 70, 84, "Up", Act::Up),
@@ -1529,7 +1566,7 @@ struct Screen {
     /// Timer second of the last update.
     last_s: u64,
     // set by the main code
-    mode: String,
+    sel: ModeSel,
     running: bool,
     /// Auto start on: starts by itself once it has the time.
     auto: bool,
@@ -1561,7 +1598,7 @@ impl Screen {
             note: String::new(),
             shown: [(String::new(), Rgb565::BLACK), (String::new(), Rgb565::BLACK)],
             last_s: u64::MAX,
-            mode: String::new(),
+            sel: ModeSel { fam: Family::Q65, period: 30, qsub: 1, jsub: 1 },
             running: false,
             auto: true,
             decoding: false,
@@ -1637,13 +1674,6 @@ impl Screen {
         }
     }
 
-    fn period(&self) -> u32 {
-        self.mode.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(30)
-    }
-    fn submode(&self) -> u8 {
-        self.mode.bytes().last().map_or(1, |c| c.saturating_sub(b'A'))
-    }
-
     /// The whole page, after a clear.
     fn redraw(&mut self) {
         self.dirty = false;
@@ -1664,11 +1694,19 @@ impl Screen {
                 if self.decoding {
                     self.text_at(110, 12, "(after this decode)", FG, BG, 19);
                 }
-                self.text_at(10, 78, "Period", FG, BG, 6);
-                self.text_at(10, 154, "Submode", FG, BG, 7);
-                let (p, sub) = (self.period(), self.submode());
-                for b in SET_BTNS.iter() {
+                let ty = (SET_ROW_H - 20) / 2;
+                self.text_at(10, SET_MODE_Y + ty, "Mode", FG, BG, 4);
+                self.text_at(10, SET_PERIOD_Y + ty, "Period", FG, BG, 6);
+                if self.sel.fam != Family::Q65 {
+                    self.text_at(130, SET_PERIOD_Y + ty, "1 minute", FG, BG, 8);
+                }
+                if self.sel.fam.submodes() > 0 {
+                    self.text_at(10, SET_SUB_Y + ty, "Submode", FG, BG, 7);
+                }
+                let (p, sub) = (self.sel.period, self.sel.sub());
+                for b in set_btns(&self.sel).iter() {
                     let on = match b.5 {
+                        Act::Fam(f) => f == self.sel.fam,
                         Act::Period(x) => x == p,
                         Act::Sub(x) => x == sub,
                         Act::Cw => self.cw,
@@ -1780,7 +1818,7 @@ impl Screen {
         let (x, y) = cal.map(raw, self.rot, self.lcd.width() as i32, self.lcd.height() as i32);
         let mut btns: Vec<Btn> = match self.page {
             Page::Main => MAIN_BTNS.to_vec(),
-            Page::Settings => SET_BTNS.to_vec(),
+            Page::Settings => set_btns(&self.sel),
             Page::Expect => EXP_BTNS.to_vec(),
             Page::Keys => key_btns(),
             Page::Cal(_) => Vec::new(),
@@ -1869,13 +1907,21 @@ impl Screen {
                     return;
                 }
             }
+            Act::Fam(f) => {
+                self.sel.fam = f;
+                self.cmds.push(format!("m{}", self.sel.name()));
+            }
             Act::Period(p) => {
-                self.mode = format!("{}{}", p, (b'A' + self.submode()) as char);
-                self.cmds.push(format!("m{}", self.mode));
+                self.sel.period = p;
+                self.cmds.push(format!("m{}", self.sel.name()));
             }
             Act::Sub(s) => {
-                self.mode = format!("{}{}", self.period(), (b'A' + s) as char);
-                self.cmds.push(format!("m{}", self.mode));
+                if self.sel.fam == Family::Q65 {
+                    self.sel.qsub = s;
+                } else {
+                    self.sel.jsub = s;
+                }
+                self.cmds.push(format!("m{}", self.sel.name()));
             }
             Act::Flip => self.cmds.push(String::from("r")),
             Act::Calibrate => self.page = Page::Cal(0),
@@ -1927,7 +1973,7 @@ impl Screen {
         } else {
             "halted (g starts)"
         };
-        let _ = write!(r0, " UTC  Q65-{}  {}", self.mode, state);
+        let _ = write!(r0, " UTC  {}  {}", self.sel.name(), state);
         self.set_row(0, r0, Rgb565::WHITE);
 
         let (r1, c1) = if sd().is_none() {
@@ -1950,7 +1996,7 @@ impl Screen {
         let w = self.lcd.width();
         let done = match (utc, self.running) {
             (Some(u), true) => {
-                let p = self.period() as i64 * 1_000_000;
+                let p = self.sel.cap_period() as i64 * 1_000_000;
                 (u.rem_euclid(p) * w as i64 / p) as u16
             }
             _ => 0,
@@ -2082,20 +2128,61 @@ struct Settings {
     rot: u8,
     /// Touch screen calibration.
     cal: Option<Cal>,
-    /// CW ID in alternate periods: the period after a Q65 decode is read as Morse.
+    /// CW ID in alternate periods: the period after a decode is read as Morse.
     cw: bool,
+    /// Mode family; `period` and `submode` are the Q65 ones, `jsub` the JT4 / JT65 submode (each
+    /// is kept while another family is in use).
+    fam: Family,
+    jsub: u8,
 }
 
 impl Settings {
+    fn sel(&self) -> ModeSel {
+        ModeSel { fam: self.fam, period: self.period, qsub: self.submode, jsub: self.jsub }
+    }
+    /// The mode's name: `Q65-30B`, `JT4G`, `JT65B`, `PI4`.
     fn mode(&self) -> String {
-        format!("{}{}", self.period, (b'A' + self.submode) as char)
+        self.sel().name()
+    }
+    /// The capture period: JT4, JT65 and PI4 are one-minute modes.
+    fn cap_period(&self) -> u32 {
+        self.sel().cap_period()
+    }
+}
+
+/// The mode chosen: family, Q65 period and submode, and the JT4 / JT65 submode.
+#[derive(Clone, Copy, PartialEq)]
+struct ModeSel {
+    fam: Family,
+    period: u32,
+    qsub: u8,
+    jsub: u8,
+}
+
+impl ModeSel {
+    fn sub(&self) -> u8 {
+        match self.fam {
+            Family::Q65 => self.qsub,
+            Family::Pi4 => 0,
+            f => self.jsub.min(f.submodes() - 1),
+        }
+    }
+    fn name(&self) -> String {
+        mode_name(self.fam, self.period, self.sub())
+    }
+    fn cap_period(&self) -> u32 {
+        if self.fam == Family::Q65 {
+            self.period
+        } else {
+            60
+        }
     }
 }
 
 fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("");
     b.print(&format!(
-        "Q65 receiver: Q65-{}  {:.0}-{:.0} Hz  ADC{} ({})  auto start {}  AP: {}",
+        "Q65 receiver: {}  {:.0}-{:.0} Hz  ADC{} ({})  auto start {}  AP: {}",
         st.mode(),
         st.fmin,
         st.fmax,
@@ -2111,7 +2198,8 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     ));
     b.print(&format!("  SD card: {}", sd_msg));
     b.print(&gps_status(timer_us()));
-    b.print("  m30B  mode (period 15/30/60, submode A-E)     f600 1800  search range, Hz");
+    b.print("  m30B  Q65 mode (period 15/30/60, submode A-E); mJT4A..mJT4G, mJT65A..mJT65C, mPI4 (one-minute modes)");
+    b.print("  f600 1800  search range, Hz (lowest tone; JT65: the sync tone)    AP messages are for Q65 only");
     b.print("  xCQ GB3MHZ JO02  use an AP (a priori) message, up to 3 (x alone stops using them)");
     b.print("  e  list the AP messages in EXPECT.TXT    e+MSG add one    eN use / stop using N    e-N delete N");
     b.print("  g     go: decode every period, now and from every power-up once the clock is set");
@@ -2134,7 +2222,7 @@ fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
     let (clock, isr, cnt) = with_rx(|r| (r.clock, r.isr_max_us, r.isr_count));
     let now = timer_us();
     let mut s = format!(
-        "-- Q65-{} {} (auto start {}); ",
+        "-- {} {} (auto start {}); ",
         st.mode(),
         if running { "running" } else { "stopped" },
         if st.auto { "on" } else { "off" }
@@ -2215,7 +2303,7 @@ fn print_rx(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::RxResult, drop
     let mut s = String::from("RX ");
     let _ = hms(d.utc_s * 1_000_000, &mut s);
     s.truncate(s.len() - 4); // no milliseconds
-    let _ = write!(s, " Q65-{}{}  ", d.period, (b'A' + st.submode) as char);
+    let _ = write!(s, " {}  ", mode_name(Family::Q65, d.period, st.submode));
     // DT as WSJT-X and the radio app show it: from the TX start, 0.5 s into a 15 / 30 s period and
     // 1 s into a 60 s one (the decoder's dt_s is from the period start)
     let tx0 = if d.period == 60 { 1.0 } else { 0.5 };
@@ -2263,6 +2351,46 @@ fn print_rx(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::RxResult, drop
             if r.template { Rgb565::YELLOW } else { Rgb565::GREEN },
         );
         b.screen.add(line, c);
+    }
+}
+
+/// The lines for a JT4 / JT65 / PI4 period: one per decode (the decoder's DT is already from the
+/// TX start).  None: not decoded, as the capture is not a minute long.
+fn print_jt(b: &mut Board, st: &Settings, d: &Done, r: Option<&q65bench::modes::JtResult>) {
+    let mut head = String::from("RX ");
+    let _ = hms(d.utc_s * 1_000_000, &mut head);
+    head.truncate(head.len() - 4);
+    let _ = write!(head, " {}  ", st.mode());
+    let mut tail = String::new();
+    if let Some(r) = r {
+        let _ = write!(tail, "  [{:.1} s]", r.ms as f32 / 1000.0);
+    }
+    if d.lost > 0 || d.late > 0 {
+        let _ = write!(tail, "  AUDIO GAPS: lost {} ms, late {}", d.lost / 16, d.late);
+    }
+    if d.clipped > 0 {
+        let _ = write!(tail, "  clipped {}", d.clipped);
+    }
+    let Some(r) = r else {
+        b.print(&format!("{}not decoded: a {} s capture (the mode changed){}", head, d.period, tail));
+        return;
+    };
+    if r.decodes.is_empty() {
+        b.print(&format!("{}no decode{}", head, tail));
+        return;
+    }
+    let mut tm = String::new();
+    let _ = hms(d.utc_s * 1_000_000, &mut tm);
+    tm.truncate(8);
+    for x in &r.decodes {
+        b.print(&format!(
+            "{}{}  {:.0} Hz  dt {:.2} s  snr {:.1} dB{}",
+            head, x.text, x.freq_hz, x.dt_s, x.snr_db, tail
+        ));
+        b.screen.add(
+            format!("{} {:<22.22} {:>4.0} {:>+5.1} {:>3.0}", tm, x.text, x.freq_hz, x.dt_s, x.snr_db),
+            Rgb565::GREEN,
+        );
     }
 }
 
@@ -2464,7 +2592,7 @@ fn main() -> ! {
     if let Some(p) = st.ppm {
         with_rx(|r| r.clock.set_rate(p as f64));
     }
-    b.screen.mode = st.mode();
+    b.screen.sel = st.sel();
     b.screen.cw = st.cw;
     b.screen.auto = st.auto;
     b.screen.rot = st.rot;
@@ -2541,10 +2669,10 @@ fn main() -> ! {
         // ---- auto start: as soon as the card and the clock are ready ----
         if st.auto && !running && sd().is_some() {
             if with_rx(|r| r.clock.is_synced()) {
-                let p = st.period;
+                let p = st.cap_period();
                 with_rx(|r| r.period = p);
                 running = true;
-                b.print(&format!("-- auto start: decoding every Q65-{} period", st.mode()));
+                b.print(&format!("-- auto start: decoding every {} period", st.mode()));
             } else if !said_waiting {
                 said_waiting = true;
                 b.print("-- auto start: waiting for the time (GPS fix with PPS, q65time.ps1 -Sync, or tap the clock for 00:00:00)");
@@ -2565,6 +2693,20 @@ fn main() -> ! {
                 led(false);
                 b.screen.set_decoding(false);
                 print_cw(&mut b, &d, r.as_ref(), ms);
+                last = Some(d);
+                continue;
+            }
+            if st.fam != Family::Q65 {
+                let src = SdPcm::new(d.slot * SLOT_BYTES, d.bytes as usize / 2);
+                // a capture of another length: the mode changed while it was made
+                let r = (d.period == 60).then(|| q65bench::modes::decode(&mut b, &src, st.fam, st.sel().sub(), st.fmin, st.fmax));
+                wr().busy = None;
+                led(false);
+                b.screen.set_decoding(false);
+                print_jt(&mut b, &st, &d, r.as_ref());
+                if r.is_some_and(|r| !r.decodes.is_empty()) {
+                    cw_parity = (d.utc_s / d.period as i64 + 1) % 2;
+                }
                 last = Some(d);
                 continue;
             }
@@ -2756,17 +2898,17 @@ fn main() -> ! {
                 st.auto = true;
                 changed = true;
                 if running {
-                    b.print(&format!("-- decoding every Q65-{} period (already running); auto start on", st.mode()));
+                    b.print(&format!("-- decoding every {} period (already running); auto start on", st.mode()));
                 } else if sd().is_none() {
                     b.print(&format!("-- auto start on; waiting for the SD card: {}", sd_msg));
                 } else if !with_rx(|r| r.clock.is_synced()) {
                     said_waiting = true;
                     b.print("-- auto start on; waiting for the time (GPS fix with PPS, or q65time.ps1 -Sync)");
                 } else {
-                    let p = st.period;
+                    let p = st.cap_period();
                     with_rx(|r| r.period = p);
                     running = true;
-                    b.print(&format!("-- decoding every Q65-{} period; auto start on", st.mode()));
+                    b.print(&format!("-- decoding every {} period; auto start on", st.mode()));
                 }
             } else if cmd == "h" {
                 st.auto = false;
@@ -2780,12 +2922,18 @@ fn main() -> ! {
                 });
                 b.print("-- halted, auto start off (a capture in progress still finishes and is decoded)");
             } else if let Some(m) = cmd.strip_prefix('m') {
-                let (num, sub) = m.split_at(m.len().saturating_sub(1));
-                let sub = sub.bytes().next().map(|c| c.to_ascii_uppercase());
-                match (num.parse::<u32>(), sub) {
-                    (Ok(p @ (15 | 30 | 60)), Some(c @ b'A'..=b'E')) => {
-                        st.period = p;
-                        st.submode = c - b'A';
+                match parse_mode(m) {
+                    Some((fam, p, sub)) => {
+                        st.fam = fam;
+                        match fam {
+                            Family::Q65 => {
+                                st.period = p;
+                                st.submode = sub;
+                            }
+                            Family::Pi4 => {}
+                            _ => st.jsub = sub,
+                        }
+                        let p = st.cap_period();
                         changed = true;
                         if running {
                             // from the next boundary of the new period
@@ -2796,9 +2944,9 @@ fn main() -> ! {
                                 }
                             });
                         }
-                        b.print(&format!("-- mode Q65-{}", st.mode()));
+                        b.print(&format!("-- mode {}", st.mode()));
                     }
-                    _ => b.print("?? mode is period (15, 30, 60) and submode (A-E), e.g. m30B"),
+                    _ => b.print("?? mode: Q65 period (15, 30, 60) and submode (A-E), e.g. m30B; or JT4A..JT4G, JT65A..JT65C, PI4"),
                 }
             } else if let Some(f) = cmd.strip_prefix('f') {
                 let v: Vec<f32> = f.split_whitespace().filter_map(|x| x.parse().ok()).collect();
@@ -2897,7 +3045,7 @@ fn main() -> ! {
                 changed = true;
                 b.print(&format!(
                     "-- CW ID in alternate periods {}",
-                    if st.cw { "on: the period after a Q65 decode is read as Morse" } else { "off" }
+                    if st.cw { "on: the period after a decode is read as Morse" } else { "off" }
                 ));
             } else if cmd == "r" {
                 st.rot = if st.rot == 3 { 1 } else { 3 };
@@ -2941,7 +3089,7 @@ fn main() -> ! {
                 }
             }
             if changed {
-                b.screen.mode = st.mode();
+                b.screen.sel = st.sel();
                 b.screen.cw = st.cw;
                 b.screen.auto = st.auto;
                 b.screen.last_s = u64::MAX;

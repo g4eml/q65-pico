@@ -527,6 +527,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jtmodes"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "mfsk-core",
+ "q65beacon",
+]
+
+[[package]]
 name = "keccak"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -839,6 +848,7 @@ dependencies = [
 name = "q65bench"
 version = "0.1.0"
 dependencies = [
+ "jtmodes",
  "libm",
  "q65beacon",
 ]
