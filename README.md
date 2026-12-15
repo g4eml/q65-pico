@@ -326,7 +326,8 @@ landscape, 48 x 16 characters of 10 x 20 (`firmware/src/lcd.rs`, drawn with `emb
 puts the card's back afterwards, as the board's C++ `Bus_SPI_Shared` does; it draws only between
 card operations. The screen shows:
 
-- the UTC time, the mode and the state (running, decoding, stopped);
+- the UTC time, the mode and the state (Capturing, Decoding, Waiting — for the time — or Halted), with
+  a light running to and fro beside Decoding while a decode is under way;
 - a second line only when there is something to say: green while the GPS has the time, red with
   no time or no SD card (blank while the time is from the PC);
 - a bar for how far through the period it is;

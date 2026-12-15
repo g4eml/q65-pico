@@ -1416,6 +1416,16 @@ const BAR_Y: u16 = 47;
 const BAR_H: u16 = 6;
 /// Touch polling interval.
 const TOUCH_POLL_US: u64 = 30_000;
+/// The decoding animation at the end of row 0: segments of a bar, a light running to and fro.
+/// Row 0's text keeps to `ANIM_COLS` while it shows.
+const ANIM_X: u16 = 332;
+const ANIM_Y: u16 = 4;
+const ANIM_SEGS: u16 = 5;
+const ANIM_SEG_W: u16 = 6;
+const ANIM_GAP: u16 = 2;
+const ANIM_H: u16 = 12;
+const ANIM_COLS: usize = 33;
+const ANIM_FRAME_US: u64 = 100_000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -1576,6 +1586,9 @@ struct Screen {
     draw_max_us: u32,
     dec_draw_us: u32,
     last_dec_draw_us: u32,
+    /// Decoding animation: frame number and when it was drawn.
+    anim_frame: u32,
+    anim_at: u64,
 }
 
 impl Screen {
@@ -1606,12 +1619,16 @@ impl Screen {
             draw_max_us: 0,
             dec_draw_us: 0,
             last_dec_draw_us: 0,
+            anim_frame: 0,
+            anim_at: 0,
         }
     }
 
     fn set_decoding(&mut self, on: bool) {
         if on {
             self.dec_draw_us = 0;
+            self.anim_frame = 0;
+            self.anim_at = 0;
         } else {
             self.last_dec_draw_us = self.dec_draw_us;
         }
@@ -1773,7 +1790,9 @@ impl Screen {
 
     fn set_row(&mut self, i: usize, t: String, c: Rgb565) {
         if self.shown[i].0 != t || self.shown[i].1 != c {
-            self.text_at(0, i as i32 * (ROW_H + 2), &t, c, Rgb565::BLACK, TOP_COLS);
+            // row 0 leaves room for the decoding animation while it shows
+            let cols = if i == 0 && self.decoding { ANIM_COLS } else { TOP_COLS };
+            self.text_at(0, i as i32 * (ROW_H + 2), &t, c, Rgb565::BLACK, cols);
             self.shown[i] = (t, c);
         }
     }
@@ -1792,6 +1811,39 @@ impl Screen {
             self.redraw();
         }
         self.tick();
+        self.animate(now);
+    }
+
+    /// While decoding, on the main page: the next frame of the animation (a light running to and
+    /// fro along a row of segments, with a dimmer one trailing).
+    fn animate(&mut self, now: u64) {
+        if !self.decoding || self.page != Page::Main || now - self.anim_at < ANIM_FRAME_US {
+            return;
+        }
+        self.anim_at = now;
+        if self.anim_frame == 0 {
+            // whatever row 0's longer text left there
+            let x0 = ANIM_COLS as u16 * 10;
+            self.lcd.fill_rect(x0, 0, TOP_COLS as u16 * 10 - x0, ROW_H as u16, Rgb565::BLACK);
+        }
+        let n = ANIM_SEGS as i32;
+        let f = (self.anim_frame % (2 * (n as u32 - 1))) as i32;
+        let (pos, back) = if f < n { (f, -1) } else { (2 * (n - 1) - f, 1) };
+        self.anim_frame = self.anim_frame.wrapping_add(1);
+        for i in 0..n {
+            let c = if i == pos {
+                Rgb565::new(0, 63, 31)
+            } else if i == pos + back {
+                Rgb565::new(0, 32, 16)
+            } else {
+                Rgb565::new(4, 8, 4)
+            };
+            let x = ANIM_X + i as u16 * (ANIM_SEG_W + ANIM_GAP);
+            self.lcd.fill_rect(x, ANIM_Y, ANIM_SEG_W, ANIM_H, c);
+        }
+        let us = (timer_us() - now) as u32;
+        self.draw_max_us = self.draw_max_us.max(us);
+        self.dec_draw_us += us;
     }
 
     fn on_tap(&mut self, raw: (i32, i32)) {
@@ -1965,13 +2017,13 @@ impl Screen {
             None => r0.push_str("--:--:--"),
         }
         let state = if self.decoding {
-            "decoding"
+            "Decoding"
         } else if self.running {
-            "running"
+            "Capturing"
         } else if self.auto {
-            "waiting"
+            "Waiting"
         } else {
-            "halted (g starts)"
+            "Halted (g starts)"
         };
         let _ = write!(r0, " UTC  {}  {}", self.sel.name(), state);
         self.set_row(0, r0, Rgb565::WHITE);
