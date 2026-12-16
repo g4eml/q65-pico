@@ -1547,6 +1547,8 @@ const BAR_Y: u16 = 47;
 const BAR_H: u16 = 6;
 /// Touch polling interval.
 const TOUCH_POLL_US: u64 = 30_000;
+/// A press on the main page's decode list (or its heading) held this long clears the list.
+const LONG_PRESS_US: u64 = 1_000_000;
 /// The decoding animation at the end of row 0: segments of a bar, a light running to and fro.
 /// Row 0's text keeps to `ANIM_COLS` while it shows.
 const ANIM_X: u16 = 332;
@@ -1738,6 +1740,9 @@ struct Screen {
     refresh: bool,
     /// The Settings page's buttons as drawn, and whether each is lit.
     drawn: Vec<(Btn, bool)>,
+    /// When a press on the main page's decode list began (held for [`LONG_PRESS_US`], it clears
+    /// the list).
+    list_press: Option<u64>,
 }
 
 /// The screen, run by core 1 (touch, clock, animation, redraws) and changed by core 0 through
@@ -1843,6 +1848,7 @@ impl Screen {
             found: None,
             refresh: false,
             drawn: Vec::new(),
+            list_press: None,
         }
     }
 
@@ -2119,6 +2125,16 @@ impl Screen {
             if let Some(raw) = self.touch.tap(now, thr) {
                 self.on_tap(raw);
             }
+            // a long press on the decode list clears it
+            if let Some(t0) = self.list_press {
+                if !self.touch.pressed() || self.page != Page::Main {
+                    self.list_press = None;
+                } else if timer_us().saturating_sub(t0) >= LONG_PRESS_US {
+                    self.list_press = None;
+                    self.list.clear();
+                    self.draw_list();
+                }
+            }
         }
         if self.dirty {
             self.redraw();
@@ -2201,6 +2217,9 @@ impl Screen {
         } else if self.page == Page::Main && waiting_for_time() {
             // the clock rows, while there is no GPS or PC time: set the clock to 00:00:00
             btns.push((0, 0, TOP_COLS as i32 * 10, 2 * ROW_H + 2, "", Act::Zero));
+        }
+        if self.page == Page::Main && y >= LIST_Y - ROW_H - 2 {
+            self.list_press = Some(timer_us());
         }
         let Some(act) = btns.iter().find(|b| x >= b.0 && x < b.0 + b.2 && y >= b.1 && y < b.1 + b.3).map(|b| b.5) else {
             return;

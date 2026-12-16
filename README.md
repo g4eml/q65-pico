@@ -399,6 +399,7 @@ otherwise be reading its code from the flash being written). The screen shows:
 - the last 12 decodes, newest at the top: time, message, Hz, DT, SNR (green blind, yellow with `T`
   a match of an AP message). Periods with no decode are not listed;
 - CW IDs (in cyan, `CW` in the DT column);
+  pressing anywhere on the list (or its heading) for 1 s clears it;
 - a Menu button at the top right.
 
 `r` turns the picture upside down (kept in flash). The clock and bar are updated once a second,

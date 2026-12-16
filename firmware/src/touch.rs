@@ -101,6 +101,10 @@ impl Touch {
         Touch { held_until: 0, down: false }
     }
 
+    /// Whether the last poll found the screen still pressed (for a long press).
+    pub fn pressed(&self) -> bool {
+        self.down
+    }
     /// Poll: the raw position of a new press (a tap), if one started since the last poll.
     pub fn tap(&mut self, now: u64, threshold: i32) -> Option<(i32, i32)> {
         // quick look first: nothing pressed is the usual case and costs one burst (0.2 ms)
