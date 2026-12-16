@@ -802,6 +802,8 @@ struct Writer {
     pending: Option<Done>,
     /// The slot being decoded or sent (never written meanwhile).
     busy: Option<u32>,
+    /// The last minute identify looked at, kept for `di` (the receiver needs only two slots).
+    keep: Option<u32>,
     next_slot: u32,
     missed: u32,
     sd_errors: u32,
@@ -815,6 +817,7 @@ static mut WR: Writer = Writer {
     st: WState::Header,
     pending: None,
     busy: None,
+    keep: None,
     next_slot: 0,
     missed: 0,
     sd_errors: 0,
@@ -870,7 +873,7 @@ fn pump() {
                 let total = u32::from_le_bytes(h[16..20].try_into().unwrap());
                 let mut slot = w.next_slot % N_SLOTS;
                 for _ in 0..N_SLOTS {
-                    if Some(slot) != w.busy && w.pending.map(|d| d.slot) != Some(slot) {
+                    if Some(slot) != w.busy && Some(slot) != w.keep && w.pending.map(|d| d.slot) != Some(slot) {
                         break;
                     }
                     slot = (slot + 1) % N_SLOTS;
@@ -1364,6 +1367,11 @@ struct Board {
     /// Typed while identify runs: a part line, and whole lines to run afterwards.
     typed: String,
     later: Vec<String>,
+    /// Identify is running (only then does [`Platform::stop`] look for a stop), it has been told to
+    /// stop, and when the serial port and taps were last looked at.
+    identifying: bool,
+    stopping: bool,
+    stop_at: u64,
 }
 
 impl Board {
@@ -1407,9 +1415,21 @@ impl Platform for Board {
         pump();
         self.screen.service();
     }
-    /// Identify stops for the Identify button or `id` typed; other lines typed meanwhile run
-    /// afterwards.
+    /// Identify stops for the Identify button, a tap on the main page's top row, or `id` typed;
+    /// other lines typed meanwhile run afterwards.  Looked at every 20 ms at most (the decoders
+    /// ask every 2 ms or so); once stopping, it stays so until identify returns.
     fn stop(&mut self) -> bool {
+        if !self.identifying {
+            return false;
+        }
+        if self.stopping {
+            return true;
+        }
+        let now = timer_us();
+        if now - self.stop_at < STOP_POLL_US {
+            return false;
+        }
+        self.stop_at = now;
         self.poll();
         let mut buf = [0u8; 64];
         let n = self.serial.read(&mut buf).unwrap_or(0);
@@ -1425,7 +1445,11 @@ impl Platform for Board {
         }
         let typed = self.later.iter().position(|l| l.trim() == "id").map(|i| self.later.remove(i)).is_some();
         let tapped = self.screen.cmds.iter().position(|c| c == "id").map(|i| self.screen.cmds.remove(i)).is_some();
-        typed || tapped
+        if typed || tapped {
+            self.stopping = true;
+            self.print("-- identify: stopping");
+        }
+        self.stopping
     }
 }
 
@@ -1462,6 +1486,8 @@ const ANIM_SEG_W: u16 = 6;
 const ANIM_GAP: u16 = 2;
 const ANIM_H: u16 = 12;
 const ANIM_COLS: usize = 33;
+/// How often identify looks for a stop (serial and taps), us.
+const STOP_POLL_US: u64 = 20_000;
 const ANIM_FRAME_US: u64 = 100_000;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1933,7 +1959,10 @@ impl Screen {
                 btns.push((10, EXP_ROW_Y + i as i32 * EXP_ROW_PITCH, 380, 40, "", Act::Row(i as u8)));
             }
         }
-        if self.page == Page::Main && waiting_for_time() {
+        if self.page == Page::Main && self.ident > 0 {
+            // the top row, while identify waits, captures or runs: stop it
+            btns.push((0, 0, TOP_COLS as i32 * 10, ROW_H + 2, "", Act::Identify));
+        } else if self.page == Page::Main && waiting_for_time() {
             // the clock rows, while there is no GPS or PC time: set the clock to 00:00:00
             btns.push((0, 0, TOP_COLS as i32 * 10, 2 * ROW_H + 2, "", Act::Zero));
         }
@@ -2076,12 +2105,12 @@ impl Screen {
             None => r0.push_str("--:--:--"),
         }
         let state = if self.ident == 2 {
-            "Identifying"
+            "Identifying: tap to stop"
         } else if self.ident == 1 {
             if with_rx(|r| matches!(r.state, RecState::Rec { .. }) && r.period == 0) {
-                "Identify: capturing"
+                "ID capturing: tap to stop"
             } else {
-                "Identify: waiting"
+                "ID waiting: tap to stop"
             }
         } else if self.decoding {
             "Decoding"
@@ -2093,7 +2122,8 @@ impl Screen {
             "Halted (g starts)"
         };
         if self.ident > 0 {
-            let _ = write!(r0, " UTC  {}", state);
+            // (no "UTC": the row has room for 33 characters beside the animation)
+            let _ = write!(r0, " {}", state);
         } else {
             let _ = write!(r0, " UTC  {}  {}", self.sel.name(), state);
         }
@@ -2364,7 +2394,7 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("  g     go: decode every period, now and from every power-up once the clock is set");
     b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
     b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
-    b.print("  i  status    d  send the last capture    l  level meter    a0/a1/a2  input GPIO26/27/28");
+    b.print("  i  status    d  send the last capture (di: identify's)    l  level meter    a0/a1/a2  input GPIO26/27/28");
     b.print("  w1/w0 CW ID on/off (all CW reading)    z  set the clock to 00:00:00 by hand");
     b.print("  id    identify an unknown beacon's mode: the next whole minute, every mode tried (id again stops)");
     b.print("  r     turn the display picture upside down    (the touch screen's Menu button does most of this too)");
@@ -2737,7 +2767,7 @@ fn main() -> ! {
         .unwrap()
         .device_class(2)
         .build();
-    let mut b = Board { usb, serial, screen: Screen::new(lcd), typed: String::new(), later: Vec::new() };
+    let mut b = Board { usb, serial, screen: Screen::new(lcd), typed: String::new(), later: Vec::new(), identifying: false, stopping: false, stop_at: 0 };
 
     start_adc_dma();
     unsafe {
@@ -2829,6 +2859,8 @@ fn main() -> ! {
     let mut said_waiting = false;
     let mut metering = false;
     let mut last: Option<Done> = None;
+    // identify's last minute (its slot is kept for `di`)
+    let mut id_last: Option<Done> = None;
     // CW ID periods: those of this parity (period number = unix s / period); set from each decode
     // to the other parity, so the period after a decode is read as Morse.  A CW period with no
     // Morse is decoded in the mode too, so a decode there moves the CW periods to the other parity.
@@ -2924,13 +2956,16 @@ fn main() -> ! {
                 b.print("-- identify: trying the modes on the minute (a few minutes; id or the Identify button stops it)");
                 let src = SdPcm::new(d.slot * SLOT_BYTES, d.bytes as usize / 2);
                 let mut store = SdStore { ncols: 0, nrows: 0, dropped: Cell::new(0) };
+                (b.identifying, b.stopping) = (true, false);
                 let r = q65bench::identify::identify(&mut b, &src, &mut store, st.fmin, st.fmax, true);
+                (b.identifying, b.stopping) = (false, false);
                 wr().busy = None;
                 led(false);
                 b.screen.set_decoding(false);
                 running = resume(&mut b, &st, was_running);
                 print_id(&mut b, &st, &d, &r);
-                last = Some(d);
+                wr().keep = Some(d.slot);
+                (last, id_last) = (Some(d), Some(d));
                 continue;
             }
             wr().busy = Some(d.slot);
@@ -3156,8 +3191,8 @@ fn main() -> ! {
                 }
                 continue;
             }
-            if cmd == "d" {
-                match (last, sd()) {
+            if cmd == "d" || cmd == "di" {
+                match (if cmd == "di" { id_last } else { last }, sd()) {
                     (Some(d), Some(sd)) => {
                         wr().busy = Some(d.slot);
                         b.print(&format!("DATA {} {}", d.bytes, d.utc_s));
@@ -3180,7 +3215,7 @@ fn main() -> ! {
                         b.print(&format!("END lost={} late={} clipped={}", d.lost, d.late, d.clipped));
                         wr().busy = None;
                     }
-                    _ => b.print("?? no capture yet"),
+                    _ => b.print(if cmd == "di" { "?? no identify yet" } else { "?? no capture yet" }),
                 }
                 continue;
             }

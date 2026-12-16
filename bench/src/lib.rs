@@ -33,7 +33,8 @@ pub trait Platform {
     fn print(&mut self, s: &str);
     /// Called often during a decode (rate-limited to about every 2 ms): keep USB alive etc.
     fn idle(&mut self) {}
-    /// Asked between the steps of a long job (identify): true stops it.
+    /// Asked often during a long job (identify: its measurement, between its tries, and inside
+    /// each decoder about every 2 ms): true stops it, and stays true until the job ends.
     fn stop(&mut self) -> bool {
         false
     }
@@ -469,7 +470,7 @@ impl<P: Platform> DebugLog for QuietLog<'_, P> {
             self.last_idle = now;
             self.p.idle();
         }
-        false
+        self.p.stop()
     }
 }
 

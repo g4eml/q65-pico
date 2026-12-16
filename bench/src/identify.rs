@@ -75,6 +75,11 @@ const WIDE_PAIRS: usize = 8;
 const WIDE_TOP: usize = 4;
 const WIDE_SHARE: f32 = 0.75;
 const WIDE_MIN: usize = 2;
+/// A steady line is the transmitter's if its loudest 2 s block is this many times its quietest
+/// (4.8 dB; a spur's blocks differ by the noise on it alone).
+const TX_LINE_CHANGE: f32 = 3.0;
+/// JT4 / JT65: the neighbouring submodes are checked this far (Hz) either side of the decode.
+const SUB_CHECK_HZ: f32 = 10.0;
 /// DT tried, from the mode's TX start, s.
 const DT_LO: f32 = -1.5;
 const DT_HI: f32 = 3.5;
@@ -163,6 +168,8 @@ pub struct Found {
     pub snr_db: f32,
     /// Where the measurement put the transmission (from the minute, s).
     pub fit: Fit,
+    /// JT4 / JT65: the decoder's sync score (10 x z); 0 for the others.
+    pub quality: i32,
 }
 
 pub struct IdResult {
@@ -364,6 +371,9 @@ pub fn measure<P: Platform, S: SampleSource + ?Sized>(p: &mut P, src: &S) -> Opt
             }
         }
         p.idle();
+        if p.stop() {
+            return None;
+        }
     }
     drop(sq);
     // power per pair of bins per block
@@ -447,6 +457,20 @@ pub fn measure<P: Platform, S: SampleSource + ?Sized>(p: &mut P, src: &S) -> Opt
         }
     }
     avg.iter_mut().for_each(|a| *a /= nsel as f32);
+    // the floor the signal is measured against: a steady line kept in the floor is the
+    // transmitter's if its level changes over the minute (the loudest 2 s block over
+    // TX_LINE_CHANGE times the quietest): a beacon's carrier on its lowest tone, giving way to the
+    // data, would otherwise hide that tone.  A receiver spur does not change: it stays in the floor
+    let mut sig_floor = floor.clone();
+    for i in 0..nbin {
+        if floor[i] > LINE * smooth[i] {
+            let lv = |b: usize| blkb[b * nbin + i] / nfr(b) as f32;
+            let (lo_b, hi_b) = (0..nblk).fold((f32::MAX, 0f32), |(l, h), b| (l.min(lv(b)), h.max(lv(b))));
+            if hi_b > TX_LINE_CHANGE * lo_b {
+                sig_floor[i] = smooth[i];
+            }
+        }
+    }
     if IDDEBUG.load(core::sync::atomic::Ordering::Relaxed) {
         // plain noise: what the quietest blocks' mean is of the overall mean, per pair of bins
         let mut r: Vec<f32> = (0..ng)
@@ -462,7 +486,8 @@ pub fn measure<P: Platform, S: SampleSource + ?Sized>(p: &mut P, src: &S) -> Opt
         p.print(&format!("   blocks with a spread of tones: {} of {}; carrier blocks: {}", nwide, nblk, (0..nblk).filter(|&b| (0..ng).any(|g| carrier[b * ng + g])).count()));
     }
     drop(blkb);
-    let ratio: Vec<f32> = (0..nbin).map(|i| avg[i] / floor[i]).collect();
+    let ratio: Vec<f32> = (0..nbin).map(|i| avg[i] / sig_floor[i]).collect();
+    drop(sig_floor);
     let (bins, _) = signal_bins(&ratio, None);
     if bins.is_empty() {
         return None;
@@ -505,6 +530,9 @@ pub fn measure<P: Platform, S: SampleSource + ?Sized>(p: &mut P, src: &S) -> Opt
             z[bi][k] = ((cum[b] - cum[a] - (cf[b] - cf[a])) / (1.2 * libm::sqrt(cf2[b] - cf2[a]))) as f32;
         }
         p.idle();
+        if p.stop() {
+            return None;
+        }
     }
     Some(Signal { f_lo: (lo + j0) as f32 * DF, f_hi: (lo + *bins.last().unwrap()) as f32 * DF, snr_avg_db, bands, z })
 }
@@ -515,6 +543,9 @@ pub fn measure<P: Platform, S: SampleSource + ?Sized>(p: &mut P, src: &S) -> Opt
 pub fn identify<P: Platform, S: SampleSource, T: SpectraStore>(p: &mut P, src: &S, store: &mut T, fmin: f32, fmax: f32, thorough: bool) -> IdResult {
     let t0 = p.now_us();
     let sig = measure(p, src);
+    if p.stop() {
+        return IdResult { signal: None, found: None, cw: None, tries: 0, stopped: true, ms: ((p.now_us() - t0) / 1000) as u32 };
+    }
     let mut cands: Vec<Cand> = Vec::new();
     if let Some(sig) = &sig {
         for spec in specs() {
@@ -526,7 +557,8 @@ pub fn identify<P: Platform, S: SampleSource, T: SpectraStore>(p: &mut P, src: &
             }
         }
         let best = cands.iter().map(|c| c.fit.contrast).fold(f32::MIN, f32::max);
-        p.print(&format!("-- identify: best fit contrast {:.2}", best));
+        let secs = (p.now_us() - t0) as f32 / 1e6;
+        p.print(&format!("-- identify: measured in {:.1} s; best fit contrast {:.2}", secs, best));
         if best < MIN_SCORE {
             cands.clear();
         }
@@ -606,6 +638,33 @@ pub fn identify<P: Platform, S: SampleSource, T: SpectraStore>(p: &mut P, src: &
             }
         }
     }
+    // JT4 / JT65: a strong signal can decode in the next submode too (tones twice or half as far
+    // apart): the neighbours are tried at the frequency found, and the best sync with the same
+    // message wins
+    if let Some(f) = found.as_mut().filter(|f| matches!(f.fam, Family::Jt4 | Family::Jt65)) {
+        let first = f.submode;
+        for sub in [first.wrapping_sub(1), first + 1] {
+            if sub >= f.fam.submodes() || p.stop() {
+                continue;
+            }
+            tries += 1;
+            let t = p.now_us();
+            let r = modes::decode(p, src, f.fam, sub, f.freq_hz - SUB_CHECK_HZ, f.freq_hz + SUB_CHECK_HZ);
+            let d = r.decodes.into_iter().find(|d| d.text == f.text);
+            let name = mode_name(f.fam, 60, sub);
+            let ms = (p.now_us() - t) / 1000;
+            match d {
+                Some(d) => {
+                    p.print(&format!("-- identify: {} as well (sync {} against {} for {})  [{:.1} s]", name, d.quality, f.quality, f.mode, ms as f32 / 1000.0));
+                    if d.quality > f.quality {
+                        (f.submode, f.mode, f.freq_hz, f.dt_s, f.snr_db, f.quality) = (sub, name, d.freq_hz, d.dt_s, d.snr_db, d.quality);
+                    }
+                }
+                None => p.print(&format!("-- identify: {} not  [{:.1} s]", name, ms as f32 / 1000.0)),
+            }
+        }
+    }
+    stopped |= p.stop();
     let cw = if found.is_none() && !stopped { crate::cw::decode(src) } else { None };
     IdResult { signal, found, cw, tries, stopped, ms: ((p.now_us() - t0) / 1000) as u32 }
 }
@@ -615,7 +674,7 @@ fn attempt<P: Platform, S: SampleSource, T: SpectraStore>(p: &mut P, src: &S, st
     let s = c.spec;
     let mode = mode_name(s.fam, s.period, s.sub);
     let t = p.now_us();
-    let r: Option<(String, f32, f32, f32)> = match s.fam {
+    let r: Option<(String, f32, f32, f32, i32)> = match s.fam {
         Family::Q65 => {
             // the period and 2 s of the next (the decoder needs the whole frame in the capture:
             // Q65-15 sends from 0.5 to 13.25 s, later by the DT)
@@ -623,20 +682,20 @@ fn attempt<P: Platform, S: SampleSource, T: SpectraStore>(p: &mut P, src: &S, st
             let cfg = RxConfig { period_s: s.period, submode: s.sub, fmin, fmax, expect: Vec::new() };
             let r = decode_rx(p, &win, store, &cfg);
             let tx0 = s.fam.tx_start_s(s.period);
-            r.decoded.map(|d| (d.text, d.freq_hz, d.dt_s - tx0, d.snr_db))
+            r.decoded.map(|d| (d.text, d.freq_hz, d.dt_s - tx0, d.snr_db, 0))
         }
         _ => {
             let r = modes::decode(p, src, s.fam, s.sub, fmin, fmax);
-            r.decodes.into_iter().next().map(|d| (d.text, d.freq_hz, d.dt_s, d.snr_db))
+            r.decodes.into_iter().next().map(|d| (d.text, d.freq_hz, d.dt_s, d.snr_db, d.quality))
         }
     };
     let ms = (p.now_us() - t) / 1000;
     let at = if s.period < 60 { format!(" from {} s", c.window) } else { String::new() };
     let at = format!("{} (fits {:.1}-{:.1} s, cost {:.1})", at, c.fit.start_s, c.fit.end_s, c.score);
     match r {
-        Some((text, freq_hz, dt_s, snr_db)) if !text.trim().is_empty() => {
+        Some((text, freq_hz, dt_s, snr_db, quality)) if !text.trim().is_empty() => {
             p.print(&format!("-- identify: {}{} {:.0}-{:.0} Hz: {}  [{:.1} s]", mode, at, fmin, fmax, text, ms as f32 / 1000.0));
-            Some(Found { fam: s.fam, period_s: s.period, submode: s.sub, window_s: c.window, mode, text, freq_hz, dt_s, snr_db, fit: c.fit })
+            Some(Found { fam: s.fam, period_s: s.period, submode: s.sub, window_s: c.window, mode, text, freq_hz, dt_s, snr_db, fit: c.fit, quality })
         }
         _ => {
             p.print(&format!("-- identify: {}{} {:.0}-{:.0} Hz: nothing  [{:.1} s]", mode, at, fmin, fmax, ms as f32 / 1000.0));

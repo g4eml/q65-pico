@@ -677,6 +677,8 @@ fn print_id(r: &q65bench::identify::IdResult) {
 fn identify_test(args: &[String]) {
     use q65bench::modes;
     let thorough = args.iter().any(|a| a == "--thorough");
+    // --beacon: a steady carrier on the lowest tone outside the frame, as a beacon sends
+    let beacon = args.iter().any(|a| a == "--beacon");
     let verbose = args.iter().any(|a| a == "-v");
     q65bench::identify::IDDEBUG.store(args.iter().any(|a| a == "-vv"), Ordering::Relaxed);
     let only: Option<&String> = args.iter().find(|a| !a.starts_with('-') && a.parse::<f64>().is_err());
@@ -785,6 +787,18 @@ fn identify_test(args: &[String]) {
         let mut sig = vec![0f32; q65bench::identify::CAPTURE_S * 8000];
         let start = w as f64 + fam.tx_start_s(period) as f64 + dt;
         assert!(modes::synth_into(&mut sig, fam, period, sub, msg, f0, start, 0.3), "{msg}: cannot be sent in {m}");
+        if beacon {
+            // a beacon's carrier on the lowest tone, at the signal's level, for the rest of the
+            // minute (0.2 s clear of the frame)
+            let on = |x: &f32| *x != 0.0;
+            let (a, b) = (sig.iter().position(on).unwrap(), sig.iter().rposition(on).unwrap());
+            let gap = 1600;
+            for (k, x) in sig.iter_mut().enumerate() {
+                if k + gap < a || k > b + gap {
+                    *x = (0.3 * (std::f64::consts::TAU * f0 * k as f64 / 8000.0).sin()) as f32;
+                }
+            }
+        }
         let pcm = capture(&sig, snr);
         if let Some(d) = std::env::var_os("IDTEST_SAVE") {
             std::fs::write(std::path::Path::new(&d).join(format!("{m}_{w}_{snr}.pcm")), pcm).unwrap();
@@ -858,7 +872,11 @@ fn jt65_sweep(args: &[String]) {
                 let mut p = Pc(Instant::now());
                 let d = modes::decode(&mut p, &src, modes::Family::Jt65, sub, 600.0, 1800.0);
                 for x in &d.decodes {
-                    if x.text == msg { good += 1 } else { bad += 1; println!("   wrong: {} {snr} dB: {}", modes::mode_name(modes::Family::Jt65, 60, sub), x.text) }
+                    if x.text == msg { good += 1 } else {
+                        bad += 1;
+                        let all: Vec<String> = d.decodes.iter().map(|y| format!("{} {:.1} Hz {:+.1} dB q{}", y.text, y.freq_hz, y.snr_db, y.quality)).collect();
+                        println!("   wrong: {} {snr} dB (sent at {:.0} Hz): {}", modes::mode_name(modes::Family::Jt65, 60, sub), 900.0 + 37.0 * r as f64, all.join("  /  "));
+                    }
                 }
             }
             println!("{} {snr:>4} dB: {good} of {reps} decoded, {bad} wrong", modes::mode_name(modes::Family::Jt65, 60, sub));

@@ -132,7 +132,7 @@ pub fn decode<P: Platform, S: SampleSource + ?Sized>(p: &mut P, src: &S, fam: Fa
             last = now;
             p.idle();
         }
-        false
+        p.stop()
     };
     let start = fam.tx_start_s(60);
     let decodes = match fam {

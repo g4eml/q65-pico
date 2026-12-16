@@ -22,7 +22,9 @@
 //!     hold the most power, the `nhard + nsoft` / runner-up gate), as ported in mfsk-core's
 //!     `jt65::chase`;
 //!  4. a codeword is kept only if its hard errors fit the sync tone's contrast ([`NHARD_MAX`]):
-//!     WSJT-X's gate alone passed false decodes from strong signals of other kinds.
+//!     WSJT-X's gate alone passed false decodes from strong signals of other kinds;
+//!  5. a decode 6 dB or more weaker than another whose tones it overlaps is dropped (a strong
+//!     signal's sidelobe read as a message).
 //!
 //! Derived from WSJT-X (C) K1JT et al. and mfsk-core (the RS code, the Chase search), GPL-3.0.
 
@@ -653,8 +655,19 @@ pub fn decode<S: SampleSource + ?Sized>(
         let snr = if pn > 0.0 { 10.0 * log10f(sig / pn * SYMBOL_RATE / 2500.0) } else { 0.0 };
         out.push(Decode { text, freq_hz: f, dt_s: t / c.fs - nominal_start_s, snr_db: snr, quality: iround(cd.z * 10.0) });
     }
+    // a decode whose tones overlap a much stronger one's (sync tones within 66 tone spacings) is
+    // that signal's sidelobe read as a message, not a second station
+    let keep: Vec<bool> = out
+        .iter()
+        .map(|d| !out.iter().any(|o| o.snr_db >= d.snr_db + OVERLAP_WEAKER_DB && (o.freq_hz - d.freq_hz).abs() <= 66.0 * spacing))
+        .collect();
+    let mut k = keep.iter();
+    out.retain(|_| *k.next().unwrap());
     out
 }
+
+/// A decode this much weaker (dB) than another whose tones it overlaps is dropped.
+const OVERLAP_WEAKER_DB: f32 = 6.0;
 
 /// The 126 channel tones (0 = sync, 2..=65 data) of a message: a standard message if it is one,
 /// else free text.
