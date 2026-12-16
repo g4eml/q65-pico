@@ -259,18 +259,18 @@ captures.
 
 ### Identify
 
-For a beacon whose mode is not known: Menu → Settings → Identify (or `id` by serial) captures the
-next whole minute, then works out the mode, period, submode and period start from it and confirms
+For a beacon whose mode is not known: Menu → Settings → Identify (or `id` by serial; the button
+goes straight back to the main page) captures the next whole minute, then works out the mode, period, submode and period start from it and confirms
 them with the receiver's own decoders. The top row shows "ID waiting: tap to stop", "ID capturing:
 tap to stop", then "Identifying: tap to stop" with the decode animation; a tap on that row,
 Identify again or `id` stops it at once (within about 20 ms, also in the middle of a decode). The
 receiver then carries on as before; commands given meanwhile run afterwards. A result is printed and goes on the main page in yellow, and
-the Settings page shows a "Use Q65-15C" (or similar) button that sets that mode, and the search
-range too if the signal is outside it. Serial shows the commands as well:
+the receiver switches to that mode at once (and moves the search range too if the signal is outside
+it), as if the commands had been typed; the settings are saved:
 
 ```
 ID 00:32:00 Q65-15C (the period from 0 s)  CQ GB3MHZ JO02  907 Hz  dt -0.12 s  snr 13.1 dB  [1 decodes tried, 35 s]
--- to use it: mQ65-15C   (or Use Q65-15C on the Settings page)
+-- switching to it: mQ65-15C
 ```
 
 How (`bench/src/identify.rs`):
@@ -411,8 +411,7 @@ at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; th
 green; a tap redraws only the buttons that changed, a row whose buttons change, or the AP messages
 list): mode Q65 / JT4 / JT65 / PI4, period 15 / 30 / 60 s (Q65 only), submode (A to E for Q65,
 A to G for JT4, A to C for JT65, none for PI4), CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), AP messages (the
-AP messages page, above), Identify (as `id`; [Identify](#identify)), Use … (after an identify
-result), and Back. The buttons send
+AP messages page, above), Identify (as `id`; [Identify](#identify)), and Back. The buttons send
 the serial commands (`m30B`, `w1`, `r`, `e…`, `x…`), so the settings are saved the same way; a change during a decode shows
 at once and applies after the decode. The input is not on the screen (GPIO28 unless changed by
 serial).

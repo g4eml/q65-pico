@@ -1598,8 +1598,6 @@ enum Act {
     Ok,
     /// Identify the mode (or stop identifying).
     Identify,
-    /// Use the mode identify found.
-    UseFound,
 }
 
 /// x, y, w, h, label, action
@@ -1613,14 +1611,10 @@ const SET_SUB_Y: i32 = 166;
 const SET_ROW_H: i32 = 48;
 const SUB_LABELS: [&str; 7] = ["A", "B", "C", "D", "E", "F", "G"];
 
-/// The settings page's buttons for this mode (the submode row has as many as the family has), and
-/// "Use <mode>" once identify has found one.
-fn set_btns(sel: &ModeSel, found: Option<&'static str>) -> Vec<Btn> {
+/// The settings page's buttons for this mode (the submode row has as many as the family has).
+fn set_btns(sel: &ModeSel) -> Vec<Btn> {
     let mut v: Vec<Btn> = Vec::new();
     v.push((100, 0, 120, 44, "Identify", Act::Identify));
-    if let Some(label) = found {
-        v.push((228, 0, 140, 44, label, Act::UseFound));
-    }
     v.push((376, 0, 104, 44, "Back", Act::Back));
     for (i, f) in Family::ALL.iter().enumerate() {
         v.push((130 + i as i32 * 86, SET_MODE_Y, 80, SET_ROW_H, f.name(), Act::Fam(*f)));
@@ -1733,8 +1727,6 @@ struct Screen {
     anim_at: u64,
     /// Identify: 0 off, 1 waiting for / capturing its minute, 2 trying the modes.
     ident: u8,
-    /// What identify found: the settings page's button label and the commands it gives.
-    found: Option<(&'static str, Vec<String>)>,
     /// Redraw only what changed on the Settings or AP messages page (a full redraw, `dirty`,
     /// fills the whole screen, about 100 ms, then every button).
     refresh: bool,
@@ -1845,7 +1837,6 @@ impl Screen {
             anim_frame: 0,
             anim_at: 0,
             ident: 0,
-            found: None,
             refresh: false,
             drawn: Vec::new(),
             list_press: None,
@@ -1924,7 +1915,7 @@ impl Screen {
     /// The Settings page's buttons and whether each is lit.
     fn set_state(&self) -> Vec<(Btn, bool)> {
         let (p, sub) = (self.sel.period, self.sel.sub());
-        set_btns(&self.sel, self.found.as_ref().map(|f| f.0))
+        set_btns(&self.sel)
             .into_iter()
             .map(|b| {
                 let on = match b.5 {
@@ -2201,7 +2192,7 @@ impl Screen {
         let (x, y) = cal.map(raw, self.rot, self.lcd.width() as i32, self.lcd.height() as i32);
         let mut btns: Vec<Btn> = match self.page {
             Page::Main => MAIN_BTNS.to_vec(),
-            Page::Settings => set_btns(&self.sel, self.found.as_ref().map(|f| f.0)),
+            Page::Settings => set_btns(&self.sel),
             Page::Expect => EXP_BTNS.to_vec(),
             Page::Keys => key_btns(),
             Page::Cal(_) => Vec::new(),
@@ -2325,11 +2316,10 @@ impl Screen {
                 self.cw = !self.cw;
                 tap_cmd(String::from(if self.cw { "w1" } else { "w0" }));
             }
-            Act::Identify => tap_cmd(String::from("id")),
-            Act::UseFound => {
-                if let Some((_, cmds)) = self.found.take() {
-                    TAPS.lock().extend(cmds);
-                }
+            Act::Identify => {
+                // straight back to the main page, whose top row shows identify's progress
+                tap_cmd(String::from("id"));
+                self.page = Page::Main;
             }
         }
         // the same page: only what changed (Flip turns the whole picture)
@@ -2873,7 +2863,7 @@ fn resume(_b: &mut Board, st: &Settings, was_running: bool) -> bool {
     was_running
 }
 
-/// Identify's result: a line, one on the screen, and the settings page's "Use <mode>" button.
+/// Identify's result: a line, one on the screen; a mode found is switched to.
 fn print_id(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::identify::IdResult) {
     let mut tm = String::new();
     let _ = hms(d.utc_s * 1_000_000, &mut tm);
@@ -2899,18 +2889,13 @@ fn print_id(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::identify::IdRe
                 let lo = (f.freq_hz - w / 2.0).clamp(100.0, 3500.0 - w);
                 cmds.push(format!("f{:.0} {:.0}", lo, lo + w));
             }
-            b.print(&format!("-- to use it: {}   (or Use {} on the Settings page)", cmds.join("  then  "), f.mode));
+            b.print(&format!("-- switching to it: {}", cmds.join("  then  ")));
             scr().add(
                 format!("{} {:<22.22} {:>4.0} {:>+5.1} {:>3.0}", tm, format!("{} {}", f.mode, f.text), f.freq_hz, f.dt_s, f.snr_db),
                 Rgb565::YELLOW,
             );
-            // (a few bytes kept for good each time: identify is run now and then)
-            let label: &'static str = alloc::boxed::Box::leak(format!("Use {}", f.mode).into_boxed_str());
-            {
-                let mut s = scr();
-                s.found = Some((label, cmds));
-                s.refresh = true;
-            }
+            // run next, as if typed (after any typed while identify ran)
+            b.later.extend(cmds);
         }
         (None, Some(c)) => {
             b.print(&format!("ID {} no mode decoded; CW: {}  {:.0} Hz  {:.0} wpm{}", tm, c.text, c.mark_hz, c.wpm, tail));
@@ -3483,7 +3468,6 @@ fn main() -> ! {
                     {
                         let mut s = scr();
                         s.ident = 1;
-                        s.found = None;
                         s.last_s = u64::MAX;
                         s.refresh = true;
                     }
@@ -3746,7 +3730,7 @@ fn main() -> ! {
         }
         if batch_changed {
             // taps have shown their changes already (and taps made since are still to come):
-            // the screen is told only of changes typed, or from identify's Use button
+            // the screen is told only of changes typed, or from identify
             let mut s = scr();
             if TAPS.lock().is_empty() && (s.sel != st.sel() || s.cw != st.cw || s.auto != st.auto) {
                 s.sel = st.sel();
