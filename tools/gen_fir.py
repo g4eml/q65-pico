@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Design the capture firmware's decimation filters and write firmware/src/capture_fir.rs.
+"""Design the receiver's decimation filters and write firmware/src/capture_fir.rs.
 
   96 kHz --[FIR1, /4]--> 24 kHz --[FIR2, /3]--> 8 kHz
 

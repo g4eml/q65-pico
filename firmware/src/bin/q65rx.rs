@@ -17,8 +17,8 @@
 //! SD card on SPI1: SCK GPIO10, card's DI (MOSI) GPIO11, card's DO (MISO) GPIO12, CS GPIO22.  FAT16
 //! or FAT32, first partition; the two files are made (4.4 MB) the first time.
 //!
-//! Time comes from a GPS (NMEA + PPS) or the USB serial port: the same `s` / `t` sync as the
-//! capture firmware (tools/q65time.ps1, tools/q65rx.ps1).
+//! Time comes from a GPS (NMEA + PPS) or the USB serial port: the `s` / `t` sync
+//! (tools/q65time.ps1, tools/q65rx.ps1).
 //!
 //! Settings (mode, search range, AP messages, input, auto start, clock rate) are kept in the
 //! second-last 4 KiB sector of flash: the receiver starts by itself at every power-up (auto start

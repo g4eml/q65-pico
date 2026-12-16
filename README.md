@@ -1,18 +1,17 @@
 # q65-pico: Q65 receiver on the Raspberry Pi Pico 2
 
 The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (Cortex-M33,
-150 MHz, single-precision FPU), in two firmwares:
-
-- `q65capture.uf2`: audio from the ADC, sent to the PC as WAV files ([Audio capture](#audio-capture-q65captureuf2));
-- `q65rx.uf2`: the receiver: captures every period to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2));
-  besides Q65 it decodes JT4, JT65 and PI4 ([JT4, JT65 and PI4](#jt4-jt65-and-pi4)), and can
-  identify an unknown beacon's mode ([Identify](#identify)).
+150 MHz, single-precision FPU), as one firmware, `q65rx.uf2`: a receiver that captures every period
+to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2)). Besides Q65 it decodes
+JT4, JT65 and PI4 ([JT4, JT65 and PI4](#jt4-jt65-and-pi4)), and can identify an unknown beacon's
+mode ([Identify](#identify)). (A benchmark and an audio capture firmware were removed on 16 Dec 2026;
+they are in the git history.)
 
 ## Quick start (the receiver)
 
 1. **Hardware**: a Pico 2 with
    - the receiver's audio into GPIO28 (pin 34): a coupling capacitor and a half-rail bias network,
-     with audio ground on AGND (pin 33) ([Audio capture](#audio-capture-q65captureuf2));
+     with audio ground on AGND (pin 33) ([Audio input](#audio-input));
    - an SD card on SPI1 ([Receiver](#receiver-q65rxuf2));
    - optionally: the ILI9488 LCD with XPT2046 touch on the same SPI1 ([Display](#display)), and a GPS
      with PPS on UART1 ([GPS](#gps)).
@@ -80,53 +79,35 @@ and 2.8 s (60 s); the template stage 0.1 to 0.4 s per candidate. Reading the cap
 1 to 2% of the time, and reading it uncached gains nothing overall. Every case finishes well inside
 its period; an empty Q65-15B period uses about 60% of its 15 s.
 
-## Audio capture (`q65capture.uf2`)
+## Audio input
 
-The second firmware samples one ADC input at 96 kHz, filters and decimates it to 8 kHz 16-bit (two
-FIR stages, flat to 3.2 kHz, about 80 dB down on everything that would fold into the band), and sends
-it over USB serial. The input is chosen with `a0` / `a1` / `a2`: GPIO26 (pin 31, the default), GPIO27
-(pin 32) or GPIO28 (pin 34). GPIO23 is driven high to put the Pico 2's regulator in PWM mode (less
-ripple). Front end: an input coupling capacitor and a half-rail bias network into the ADC pin, with the
-audio ground on AGND (pin 33).
+The receiver samples one ADC input at 96 kHz, filters and decimates it to 8 kHz 16-bit (two FIR
+stages, flat to 3.2 kHz, about 80 dB down on everything that would fold into the band;
+`bench/src/dsp.rs`, coefficients from `tools/gen_fir.py`). The input is chosen with `a0` / `a1` /
+`a2`: GPIO26 (pin 31), GPIO27 (pin 32) or GPIO28 (pin 34, the default). GPIO23 is driven high to put
+the Pico 2's regulator in PWM mode (less ripple). Front end: an input coupling capacitor and a
+half-rail bias network into the ADC pin, with the audio ground on AGND (pin 33).
 
-1. Copy `q65capture.uf2` to the Pico 2 (BOOTSEL). Check the level, either in a terminal (`a2` Enter
-   to pick the input, then `l` Enter; Enter stops it) or with the script:
+Check the level, either in a terminal (`l` Enter; Enter stops it) or with the script:
 
-   ```
-   powershell -ExecutionPolicy Bypass -File q65level.ps1 -Port COM25 -Adc 2 -Lines 6
-   ```
+```
+powershell -ExecutionPolicy Bypass -File q65level.ps1 -Port COM28 -Lines 6
+```
 
-   Each line: DC at the pin (about 1.65 V with a working bias), rms and peak level, raw ADC range,
-   50/100/150 Hz hum, sample rate. Aim for band noise of about 20 to 100 mV rms (−35 to −20 dBFS)
-   with no CLIPPING. A strong steady signal can dominate the rms; then judge the noise from a
-   recording.
-2. Close the terminal and record periods (no installs needed):
+Each line: DC at the pin (about 1.65 V with a working bias), rms and peak level, raw ADC range,
+50/100/150 Hz hum. Aim for band noise of about 20 to 100 mV rms (−35 to −20 dBFS) with no CLIPPING.
+A strong steady signal can dominate the rms; then judge the noise from a capture (`d`).
 
-   ```
-   powershell -ExecutionPolicy Bypass -File q65capture.ps1 -Port COM25 -Adc 2 -Period 30 -Count 10
-   ```
-
-   The script sets the Pico's clock from the PC's (see *Time* below) and puts it in periodic mode
-   (`p30`): at each UTC period boundary the Pico itself starts `Period − 2` seconds of audio, timed to
-   the ADC sample, and the script saves `captures\YYYYMMDD_HHMMSS.wav` (named from the Pico's start
-   time). Each line shows the Pico's `END` report (dropped bytes, late ring reads, largest ring lag,
-   clipped samples, sample rate) and how far its clock had drifted from the PC's; the script then
-   resyncs it in the 2 s gap. `-NoResync` only measures, to see how the Pico keeps time on its own.
-3. Decode the files with the radio app's decoder (`expect=` message optional):
-
-   ```
-   hostcheck/target/release/hostcheck decode --period 30 --sub B --expect "CQ GB3MHZ JO02" captures/*.wav
-   ```
-
-`hostcheck dsp` tests the capture signal path on the PC: tone response, the level meter, and stored
+`hostcheck dsp` tests the signal path on the PC: tone response, the level meter, and stored
 captures turned into 96 kHz 12-bit ADC samples, filtered and decoded. `hostcheck clock` tests the
-clock: rate measurement, holdover, period boundaries.
+clock: rate measurement, holdover, period boundaries. `hostcheck decode --period 30 --sub B
+--expect "CQ GB3MHZ JO02" files.wav` decodes WAV files with the radio app's decoder.
 
-First test (13 Dec 2026, Pico 2 on GPIO28, a simulated GB3MHZ Q65-30B signal through the IC-9700):
-20 periods recorded with nothing dropped, no clipping, no late reads and 96 000 Hz throughout. With
-the simulator's frequency drift fixed, 5 of 5 Q65 periods decoded blind (before, both the Pico chain
-and the IC-9700 decoded 2 of 5). Band noise was about −45 dBFS, so about 10 dB more audio would give
-more margin.
+Until 16 Dec 2026 a separate capture firmware (`q65capture.uf2`, with `q65capture.ps1`) sent the
+audio to the PC as WAV files; it is in the git history. Its first test (13 Dec 2026, GPIO28, a
+simulated GB3MHZ Q65-30B signal through the IC-9700): 20 periods recorded with nothing dropped, no
+clipping, no late reads and 96 000 Hz throughout; with the simulator's frequency drift fixed, 5 of
+5 Q65 periods decoded blind (before, both the Pico chain and the IC-9700 decoded 2 of 5).
 
 ### Time
 
@@ -147,14 +128,15 @@ The receiver keeps the measured rate in flash (saved when a new measurement diff
 1 ppm) and uses it from power-up, so a single sync is enough: after one PC sync the clock was 0.017
 ms off the PC's 79 s later (without the rate it gains about 4 ms a minute).
 
-Test (13 Dec 2026): USB round trip 0.6 ms. This Pico's timer runs about 71 ppm fast against the
-PC. Before the rate was known it gained 4 ms in the first minute; after that the clock stayed within
-50 µs of the PC's between 30 s resyncs, and with no resync it drifted only 0.14 ms in 4.5 minutes.
-All 7 transmitted periods recorded under Pico timing decoded (nothing dropped, 96 000 Hz).
+Test (13 Dec 2026, with the capture firmware): USB round trip 0.6 ms. This Pico's timer runs about
+71 ppm fast against the PC. Before the rate was known it gained 4 ms in the first minute; after that
+the clock stayed within 50 µs of the PC's between 30 s resyncs, and with no resync it drifted only
+0.14 ms in 4.5 minutes. All 7 transmitted periods recorded under Pico timing decoded (nothing
+dropped, 96 000 Hz).
 
 ## Receiver (`q65rx.uf2`)
 
-Captures every T/R period from the ADC (same input, filters and front end as `q65capture.uf2`),
+Captures every T/R period from the ADC (input, filters and front end under [Audio input](#audio-input)),
 keeps the audio on an SD card, and decodes it on the Pico with the radio app's settings: a blind
 decode, then the tone-rank match of up to three AP (a priori) messages. The time comes from a GPS
 (*GPS* below) or from the PC (*Time* above).
@@ -471,14 +453,13 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses, and `jtmodes` (the JT4, JT65 and PI4 decoders); [`decoder/README.md`](decoder/README.md) says where they come from |
 | `bench/` | the cases (for `hostcheck`), the capture readers, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser, `cw.rs` the CW ID decoder, `modes.rs` the JT4 / JT65 / PI4 modes, `identify.rs` the mode identify |
-| `firmware/` | Pico 2 firmware: `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver, `src/touch.rs` the XPT2046 touch driver |
+| `firmware/` | Pico 2 firmware: `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver, `src/touch.rs` the XPT2046 touch driver |
 | `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `cw` reads CW IDs (WAV or raw `.pcm`, `--noise` dB, `--from` s); `gps` tests the NMEA parser; `jt` decodes JT4 / JT65 / PI4 files, `modes` checks those decoders, `jt65sweep` JT65's sensitivity and false decodes; `identify` / `idtest` the mode identify on files / synthetic minutes (`--beacon` with a carrier); `q15cap` Q65-15's DT range |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
-| `tools/q65capture.ps1` | Windows script: records Q65 periods from the capture firmware as WAV files |
-| `tools/q65time.ps1` | Windows script: compares the capture firmware's clock with the PC's, and sets it |
+| `tools/q65time.ps1` | Windows script: compares the receiver's clock with the PC's, and sets it |
 | `tools/q65rx.ps1` | Windows script: sets up and starts the receiver, shows and logs its decodes |
-| `tools/q65level.ps1` | Windows script: prints a few seconds of the capture firmware's level meter |
+| `tools/q65level.ps1` | Windows script: prints a few seconds of the receiver's level meter |
 | `tools/sync-decoder.sh` | refreshes `decoder/` from an icap-sdk checkout |
 | `data/` | the cases' captures: raw s16 mono at 8 kHz |
 
@@ -514,7 +495,6 @@ Prerequisites:
 
 ```sh
 cd firmware && cargo build --release && cd ..
-python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/capture q65capture.uf2
 python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/q65rx q65rx.uf2
 
 cd hostcheck && cargo run --release        # PC run of the same cases (-v for the stage log)

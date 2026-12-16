@@ -39,7 +39,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 if ($Log -eq "") { $Log = Join-Path $PSScriptRoot "q65rx.log" }
-# --- Pico clock sync over the serial port (the same code is in q65capture.ps1, q65time.ps1 and q65rx.ps1) ---
+# --- Pico clock sync over the serial port (the same code is in q65time.ps1 and q65rx.ps1) ---
 Add-Type -Namespace Q65 -Name Win -MemberDefinition '[DllImport("kernel32.dll")] public static extern void GetSystemTimePreciseAsFileTime(out long t);'
 function Get-UtcUs {
     $t = 0L

@@ -1,5 +1,4 @@
-# Pico 2 (RP2350) firmware: the receiver (src/bin/q65rx.rs) and the audio capture
-# (src/bin/capture.rs).
+# Pico 2 (RP2350) firmware: the receiver (src/bin/q65rx.rs).
 [package]
 name = "q65pico-bench"
 version = "0.1.0"

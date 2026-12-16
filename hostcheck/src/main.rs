@@ -147,7 +147,7 @@ fn decode_pcm(name: String, pcm: Vec<u8>, period_s: u32, submode: u8, expect: &s
 }
 
 /// `hostcheck decode [--period 15|30|60] [--sub A..E] [--expect "MSG"] [-v] file.wav...`
-/// (8 kHz mono 16-bit WAV files, as q65capture.ps1 writes them).
+/// (8 kHz mono 16-bit WAV files).
 fn decode_files(args: &[String]) {
     let mut period = 30u32;
     let mut sub = 1u8;

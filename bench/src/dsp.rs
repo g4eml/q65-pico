@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Capture signal path, shared by the capture firmware and the PC tests:
+//! Capture signal path, shared by the receiver and the PC tests:
 //! 12-bit ADC samples at 96 kHz -> two FIR decimators (/4, /3) -> DC removal -> 8 kHz s16, plus the
 //! statistics the level meter prints.
 
