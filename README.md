@@ -1,9 +1,8 @@
 # q65-pico: Q65 receiver on the Raspberry Pi Pico 2
 
 The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (Cortex-M33,
-150 MHz, single-precision FPU), in three firmwares:
+150 MHz, single-precision FPU), in two firmwares:
 
-- `q65bench.uf2`: how long decodes take, on captures stored in flash (below);
 - `q65capture.uf2`: audio from the ADC, sent to the PC as WAV files ([Audio capture](#audio-capture-q65captureuf2));
 - `q65rx.uf2`: the receiver: captures every period to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2));
   besides Q65 it decodes JT4, JT65 and PI4 ([JT4, JT65 and PI4](#jt4-jt65-and-pi4)), and can
@@ -46,8 +45,11 @@ With no GPS or PC, tap the clock at the top left of the main page to set it to 0
 
 ## Cases
 
-All are decoded at 8 kHz with a 600–1800 Hz search, using the radio app's method: a blind decode,
-then the tone-rank match against the `expect=` message if the blind decode fails.
+Stored captures that `hostcheck` (run with no arguments) decodes on the PC as a check of the
+decoder; until 16 Dec 2026 a benchmark firmware (`q65bench.uf2`) also decoded them on the Pico from
+flash (results below). All are decoded at 8 kHz with a 600–1800 Hz search, using the radio app's
+method: a blind decode, then the tone-rank match against the `expect=` message if the blind decode
+fails.
 
 | Case | Capture | IC-9700 time |
 |---|---|---|
@@ -61,7 +63,8 @@ The synthetic captures were made with icap-sdk's `apps/q65/host/q65gen`.
 
 ## Results
 
-Pico 2 at 150 MHz, 12 Dec 2026. All five decodes give the same results as the PC and the IC-9700.
+Pico 2 at 150 MHz, 12 Dec 2026, with the benchmark firmware (since removed; it is in the git history
+before 16 Dec 2026). All five decodes give the same results as the PC and the IC-9700.
 
 | Case | Captures read through the cache (default) | Uncached (`u`) | IC-9700 |
 |---|---|---|---|
@@ -76,28 +79,6 @@ candidates of an empty period take about 7.5 s. The spectra take 0.7 s (15 s per
 and 2.8 s (60 s); the template stage 0.1 to 0.4 s per candidate. Reading the capture from flash is
 1 to 2% of the time, and reading it uncached gains nothing overall. Every case finishes well inside
 its period; an empty Q65-15B period uses about 60% of its 15 s.
-
-## Use
-
-1. Hold BOOTSEL, plug the Pico 2 in, and copy `q65bench.uf2` to the `RP2350` drive.
-2. Open the new serial port (any baud rate) in a terminal (PuTTY, Tera Term, `screen`...).
-3. Press a key:
-   - **Enter**: run every case, with the decoder's stage log (`+ms` since the decode started, as in `Q65DBG.TXT`)
-   - **q**: results and times only
-   - **u**: like Enter, but the captures are read through the RP2350's uncached flash alias, so
-     streaming them does not evict the decoder's code from the 16 KB XIP cache (by default they are
-     read through the cache). Comparing the two shows how much the cache matters.
-   - any other key: show the menu. It is also shown when a terminal that sets DTR opens the port;
-     with one that does not, press a key to see it.
-
-Each case's stage log is printed after its decode, so the USB output does not add to the time.
-
-The LED flashes briefly every 2 s while idle and stays on while the cases run. If the firmware
-crashes it saves where (in the watchdog scratch registers), restarts, and the menu then shows a
-`!! the last run crashed` line with the code address. The menu also shows a quick CPU check.
-
-During a decode a `... N s` line appears every 5 s. Each case also prints how fast one pass through
-its capture is read from flash, and how much of the decode time went on reading the capture.
 
 ## Audio capture (`q65capture.uf2`)
 
@@ -489,8 +470,8 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 | Path | What |
 |---|---|
 | `decoder/` | copies of the radio app's decoder (`q65beacon`) and of the patched `mfsk-core` crate it uses, and `jtmodes` (the JT4, JT65 and PI4 decoders); [`decoder/README.md`](decoder/README.md) says where they come from |
-| `bench/` | the cases, the flash capture reader, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser, `cw.rs` the CW ID decoder, `modes.rs` the JT4 / JT65 / PI4 modes, `identify.rs` the mode identify |
-| `firmware/` | Pico 2 firmware: `src/main.rs` the decode benchmark, `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver, `src/touch.rs` the XPT2046 touch driver |
+| `bench/` | the cases (for `hostcheck`), the capture readers, the RAM spill store, the timing log; `dsp.rs` the capture filters and level meter, `clock.rs` the UTC clock, `gps.rs` the NMEA RMC parser, `cw.rs` the CW ID decoder, `modes.rs` the JT4 / JT65 / PI4 modes, `identify.rs` the mode identify |
+| `firmware/` | Pico 2 firmware: `src/bin/capture.rs` the audio capture, `src/bin/q65rx.rs` the receiver (SD card, GPS, display), `src/lcd.rs` the ILI9488 driver, `src/touch.rs` the XPT2046 touch driver |
 | `hostcheck/` | the same cases on the PC: checks the results and measures the decoder's heap; `decode` / `rx` decode WAV files; `cw` reads CW IDs (WAV or raw `.pcm`, `--noise` dB, `--from` s); `gps` tests the NMEA parser; `jt` decodes JT4 / JT65 / PI4 files, `modes` checks those decoders, `jt65sweep` JT65's sensitivity and false decodes; `identify` / `idtest` the mode identify on files / synthetic minutes (`--beacon` with a carrier); `q15cap` Q65-15's DT range |
 | `tools/elf2uf2.py` | ELF to UF2 converter (Python standard library only) |
 | `tools/gen_fir.py` | designs the capture filters (writes `firmware/src/capture_fir.rs`) |
@@ -499,11 +480,11 @@ longest card write 68 ms, queue peak 6 KiB, no audio gaps, no SD errors, stack p
 | `tools/q65rx.ps1` | Windows script: sets up and starts the receiver, shows and logs its decodes |
 | `tools/q65level.ps1` | Windows script: prints a few seconds of the capture firmware's level meter |
 | `tools/sync-decoder.sh` | refreshes `decoder/` from an icap-sdk checkout |
-| `data/` | the captures: raw s16 mono at 8 kHz |
+| `data/` | the cases' captures: raw s16 mono at 8 kHz |
 
-Memory on the Pico 2 (benchmark): decoder heap 224 KiB (peak measured on the PC: 212.7 KB), spill store
-224 KiB (on the radio this is an SD file, `Q65SPEC.TMP`), stack about 64 KiB. Flash: 3.2 MB of 4 MB,
-most of it the captures.
+Memory on the Pico 2 (receiver): heap 220 KiB (peaks measured on the PC: 212.7 KB for a Q65-60E
+decode, 214.4 KB for identify), the decoder's spill store on the SD card (`Q65SPEC.TMP`, as on the
+radio). Flash: about 580 KiB of 4 MiB.
 
 ## Build
 
@@ -533,7 +514,6 @@ Prerequisites:
 
 ```sh
 cd firmware && cargo build --release && cd ..
-python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/q65pico-bench q65bench.uf2
 python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/capture q65capture.uf2
 python3 tools/elf2uf2.py firmware/target/thumbv8m.main-none-eabihf/release/q65rx q65rx.uf2
 

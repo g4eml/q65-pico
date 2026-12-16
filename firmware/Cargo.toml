@@ -1,5 +1,5 @@
-# Pico 2 (RP2350) firmware: runs the Q65 decode benchmark on stored captures and prints the
-# timings over USB serial.
+# Pico 2 (RP2350) firmware: the receiver (src/bin/q65rx.rs) and the audio capture
+# (src/bin/capture.rs).
 [package]
 name = "q65pico-bench"
 version = "0.1.0"

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Q65 decode benchmark shared by the Pico 2 firmware and the PC check.
+//! Shared by the Pico 2 firmware (the receiver, the capture) and the PC check (hostcheck): the stored
+//! test cases, the capture readers, the spill store, the DSP, clock, GPS, CW, JT modes and identify.
 //!
-//! Each case is a stored 8 kHz s16 capture (in flash on the Pico) decoded by the unmodified
+//! Each case is a stored 8 kHz s16 capture decoded by the unmodified
 //! `q65beacon` decoder with the radio app's settings: `BlindThenRank`, i.e. a blind decode first and,
 //! when that fails, the tone-rank match against the `expect=` message.  The decoder's SD-card spill
 //! store is a RAM buffer here.  Every log line the decoder writes is printed with the milliseconds
