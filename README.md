@@ -269,13 +269,14 @@ the receiver switches to that mode at once (and moves the search range too if th
 it), as if the commands had been typed; the settings are saved:
 
 ```
-ID 00:32:00 Q65-15C (the period from 0 s)  CQ GB3MHZ JO02  907 Hz  dt -0.12 s  snr 13.1 dB  [1 decodes tried, 35 s]
+ID 17:15:00 Q65-15C (the period from 0 s)  CQ GB3MHZ JO02  933 Hz  dt -0.26 s  snr 9.7 dB  [1 decodes tried, 9 s]
 -- switching to it: mQ65-15C
 ```
 
 How (`bench/src/identify.rs`):
 
-1. **Measure** (about 33 s on the Pico): the noise floor in each pair of bins from the quietest 2 s
+1. **Measure** (about 7 s on the Pico: two passes of 467 FFTs, the card read in each; the Hann
+   window is worked out once, as `cosf` for every sample took 30 s at first): the noise floor in each pair of bins from the quietest 2 s
    blocks of the minute; steady carriers (a pair well over the floor whose power hardly changes
    from frame to frame) are found block by block and left out; the blocks holding a spread of tones
    (a data signal, not a carrier's or CW's one or two lines), if any, give the signal's lowest tone
@@ -314,7 +315,8 @@ Q65-15C at the first try, 35 s after the minute ended. The receiver then decoded
 tone outside the frame: identify took it for floor and searched near the first data tone for 4
 minutes (the minute fetched with `di`); with the transmitter-line test above it was found at the
 first try on the Pico (16 Dec 2026, above), 35 s after the minute ended. Stopping by `id` in the
-middle of a decode took effect at once.
+middle of a decode took effect at once. With the window worked out once (16 Dec 2026) the answer
+came 9 s after the minute ended (measured in 7.0 s, was 37 s).
 
 ### CW ID
 

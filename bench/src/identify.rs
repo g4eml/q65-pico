@@ -276,11 +276,12 @@ fn cost(spec: &Spec, f: &Fit, best: f32, sig: &Signal) -> f32 {
     2.0 * (best - f.contrast) / best.max(1e-6) + SPAN_OVER * over + SPAN_UNDER * under
 }
 
-/// FFT of frame `k` (Hann window).
-fn frame<S: SampleSource + ?Sized>(src: &S, k: usize, re: &mut [f32], im: &mut [f32]) {
+/// FFT of frame `k`, windowed by `win` (the Hann window, worked out once: `cosf` for every sample
+/// of every frame took 30 of the 37 s on the Pico, whose FPU does single precision only).
+fn frame<S: SampleSource + ?Sized>(src: &S, k: usize, win: &[f32], re: &mut [f32], im: &mut [f32]) {
     src.read_block(k * HOP, re);
     for i in 0..NFFT {
-        re[i] *= hann(i, NFFT);
+        re[i] *= win[i];
         im[i] = 0.0;
     }
     fft(re, im);
@@ -352,8 +353,9 @@ pub fn measure<P: Platform, S: SampleSource + ?Sized>(p: &mut P, src: &S) -> Opt
     let mut steady = vec![false; ng * nblk];
     let mut sq = vec![0f32; ng];
     let (mut re, mut im) = (vec![0f32; NFFT], vec![0f32; NFFT]);
+    let win: Vec<f32> = (0..NFFT).map(|i| hann(i, NFFT)).collect();
     for k in 0..nf {
-        frame(src, k, &mut re, &mut im);
+        frame(src, k, &win, &mut re, &mut im);
         let bk = (k / BLOCK).min(nblk - 1);
         for i in 0..nbin {
             blkb[bk * nbin + i] += re[lo + i] * re[lo + i] + im[lo + i] * im[lo + i];
@@ -519,7 +521,7 @@ pub fn measure<P: Platform, S: SampleSource + ?Sized>(p: &mut P, src: &S) -> Opt
     let mut z = vec![vec![0f32; nf]; bands.len()];
     let mut cum = vec![0f64; top + 1];
     for k in 0..nf {
-        frame(src, k, &mut re, &mut im);
+        frame(src, k, &win, &mut re, &mut im);
         let bk = (k / BLOCK).min(nblk - 1);
         for j in 0..top {
             let i = lo + j0 + j;
