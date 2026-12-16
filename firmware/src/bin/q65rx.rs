@@ -67,11 +67,11 @@ mod touch;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, UnsafeCell};
 use core::fmt::Write as _;
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_sdmmc::sdcard::spi::AcquireOpts;
@@ -524,7 +524,7 @@ impl Rx {
 
 #[interrupt]
 fn UART1_IRQ() {
-    unsafe { (*addr_of_mut!(RX)).assume_init_mut() }.gps_rx();
+    with_rx(|r| r.gps_rx());
 }
 
 /// PPS rising edge on GPIO3.
@@ -537,9 +537,10 @@ fn IO_IRQ_BANK0() {
     PPS_N.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Run `f` on the signal-path state with the timer interrupt held off.
+/// Run `f` on the signal-path state with the timer interrupt held off and core 1 (the display,
+/// which reads the clock) kept out: a critical section, which takes the RP2350's hardware spinlock.
 fn with_rx<R>(f: impl FnOnce(&mut Rx) -> R) -> R {
-    cortex_m::interrupt::free(|_| f(unsafe { (*addr_of_mut!(RX)).assume_init_mut() }))
+    critical_section::with(|_| f(unsafe { (*addr_of_mut!(RX)).assume_init_mut() }))
 }
 
 #[interrupt]
@@ -548,7 +549,7 @@ fn TIMER0_IRQ_0() {
     t.intr().write(|w| unsafe { w.bits(1) });
     let next = t.timerawl().read().bits().wrapping_add(TICK_US);
     t.alarm0().write(|w| unsafe { w.bits(next) });
-    unsafe { (*addr_of_mut!(RX)).assume_init_mut() }.service();
+    with_rx(|r| r.service());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -590,7 +591,9 @@ impl Disk {
 }
 impl BlockDevice for Disk {
     type Error = embedded_sdmmc::SdCardError;
+    // each holds SPI1 against the display (core 1) for the whole operation
     fn read(&self, blocks: &mut [Block], start: BlockIdx) -> Result<(), Self::Error> {
+        let _bus = lcd::BusGuard::new();
         self.last_read.set(start.0);
         if self.floppy_type == 0 {
             return self.card.read(blocks, start);
@@ -607,6 +610,7 @@ impl BlockDevice for Disk {
         self.card.read(blocks, BlockIdx(first - 1))
     }
     fn write(&self, blocks: &[Block], start: BlockIdx) -> Result<(), Self::Error> {
+        let _bus = lcd::BusGuard::new();
         if self.floppy_type == 0 {
             return self.card.write(blocks, start);
         }
@@ -618,7 +622,10 @@ impl BlockDevice for Disk {
         self.card.write(blocks, BlockIdx(first - 1))
     }
     fn num_blocks(&self) -> Result<embedded_sdmmc::BlockCount, Self::Error> {
-        let n = self.card.num_blocks()?;
+        let n = {
+            let _bus = lcd::BusGuard::new();
+            self.card.num_blocks()?
+        };
         Ok(embedded_sdmmc::BlockCount(n.0 + (self.floppy_type != 0) as u32))
     }
 }
@@ -1078,6 +1085,8 @@ fn extend_file(b: &mut Board, vm: &Vm, file: RawFile, bytes: u32, name: &str) ->
 
 /// Start the card and open (making them the first time) the two files.
 fn sd_start(b: &mut Board, card: Card, peri_hz: u32) -> Result<(), String> {
+    // SPI1 held against the display while the card is set up directly
+    let bus = lcd::BusGuard::new();
     let bytes = card.num_bytes().map_err(|e| format!("card: {:?}", e))?;
     // block 0 at 400 kHz, then the fastest speed that reads it the same
     let mut slow = [Block::new()];
@@ -1121,6 +1130,7 @@ fn sd_start(b: &mut Board, card: Card, peri_hz: u32) -> Result<(), String> {
             _ => "no partition table, FAT12/16 from block 0",
         }
     ));
+    drop(bus);
     let card_blocks = (bytes / 512) as u32;
     let vm: Vm = VolumeManager::new(Disk { card, floppy_type, card_blocks, last_read: Cell::new(0) }, FixedTime);
     let vol = vm.open_raw_volume(VolumeIdx(0)).map_err(|e| format!("volume: {:?}", e))?;
@@ -1350,8 +1360,67 @@ impl Settings {
         if now == &page[..] {
             return false;
         }
+        // core 1 runs from flash too: it waits in RAM while the flash is written
+        if !core1_park() {
+            return false;
+        }
         cortex_m::interrupt::free(|_| unsafe { flash_page_write(addr_of!(FLASH_FNS) as *const FlashFns, SET_OFFS, page.as_ptr()) });
+        PARK.store(0, Ordering::Release);
         true
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// core 1: the touch screen and display
+
+/// Core 1's stack (in words).
+static CORE1_STACK: hal::multicore::Stack<4096> = hal::multicore::Stack::new();
+static CORE1_UP: AtomicBool = AtomicBool::new(false);
+/// Core 1 parked for a flash write: 0 running, 1 asked to park, 2 going to park, 3 parked in RAM.
+static PARK: AtomicU8 = AtomicU8::new(0);
+
+/// Core 1: the touch screen, clock rows, animation and redraws, about every millisecond.
+fn core1_main() {
+    loop {
+        if PARK.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            unsafe { core1_parked(PARK.as_ptr()) };
+        }
+        // (skipped while core 0 holds the screen)
+        if let Some(mut s) = SCREEN.try_lock() {
+            s.service();
+        }
+        lcd::delay_us(1000);
+    }
+}
+
+/// Core 1 waits here, in RAM, touching no flash, until the flash write is done.
+#[inline(never)]
+#[link_section = ".data.ramfunc"]
+unsafe fn core1_parked(park: *mut u8) {
+    write_volatile(park, 3);
+    cortex_m::asm::dsb();
+    while read_volatile(park) != 0 {}
+    cortex_m::asm::dsb();
+}
+
+/// Park core 1 in RAM (true once it is there; false if it did not come within a second, when the
+/// flash is left alone).  Core 0 must not hold the screen meanwhile.
+fn core1_park() -> bool {
+    if !CORE1_UP.load(Ordering::Acquire) {
+        return true;
+    }
+    PARK.store(1, Ordering::Release);
+    let t0 = timer_us();
+    loop {
+        match PARK.load(Ordering::Acquire) {
+            3 => return true,
+            1 if timer_us() - t0 > 1_000_000 => {
+                if PARK.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1363,7 +1432,6 @@ type Bus = hal::usb::UsbBus;
 struct Board {
     usb: UsbDevice<'static, Bus>,
     serial: SerialPort<'static, Bus>,
-    screen: Screen,
     /// Typed while identify runs: a part line, and whole lines to run afterwards.
     typed: String,
     later: Vec<String>,
@@ -1413,7 +1481,6 @@ impl Platform for Board {
     fn idle(&mut self) {
         self.poll();
         pump();
-        self.screen.service();
     }
     /// Identify stops for the Identify button, a tap on the main page's top row, or `id` typed;
     /// other lines typed meanwhile run afterwards.  Looked at every 20 ms at most (the decoders
@@ -1444,7 +1511,10 @@ impl Platform for Board {
             }
         }
         let typed = self.later.iter().position(|l| l.trim() == "id").map(|i| self.later.remove(i)).is_some();
-        let tapped = self.screen.cmds.iter().position(|c| c == "id").map(|i| self.screen.cmds.remove(i)).is_some();
+        let tapped = {
+            let mut t = TAPS.lock();
+            t.iter().position(|c| c == "id").map(|i| t.remove(i)).is_some()
+        };
         if typed || tapped {
             self.stopping = true;
             self.print("-- identify: stopping");
@@ -1629,8 +1699,6 @@ struct Screen {
     /// Raw readings at the calibration targets so far.
     cal_raw: [(i32, i32); 3],
     last_poll: u64,
-    /// Commands from the buttons, for the main code to run as if typed.
-    cmds: Vec<String>,
     /// Oldest first: the newest is drawn at the bottom and the list scrolls up when full.
     list: Vec<(String, Rgb565)>,
     /// The AP messages (in use or not), as the main code last gave them, plus taps since.
@@ -1665,6 +1733,81 @@ struct Screen {
     ident: u8,
     /// What identify found: the settings page's button label and the commands it gives.
     found: Option<(&'static str, Vec<String>)>,
+    /// Redraw only what changed on the Settings or AP messages page (a full redraw, `dirty`,
+    /// fills the whole screen, about 100 ms, then every button).
+    refresh: bool,
+    /// The Settings page's buttons as drawn, and whether each is lit.
+    drawn: Vec<(Btn, bool)>,
+}
+
+/// The screen, run by core 1 (touch, clock, animation, redraws) and changed by core 0 through
+/// short-lived [`scr`] guards.  A spinlock: 0 free, else the holder's core number + 1.
+struct Shared<T> {
+    owner: AtomicU8,
+    v: UnsafeCell<MaybeUninit<T>>,
+}
+unsafe impl<T> Sync for Shared<T> {}
+struct Held<'a, T>(&'a Shared<T>);
+impl<T> Shared<T> {
+    const fn new() -> Self {
+        Shared { owner: AtomicU8::new(0), v: UnsafeCell::new(MaybeUninit::uninit()) }
+    }
+    /// Once, before anything takes it.
+    fn init(&self, v: T) {
+        unsafe { (*self.v.get()).write(v) };
+    }
+    fn try_lock(&self) -> Option<Held<'_, T>> {
+        let me = core_tag();
+        if self.owner.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            Some(Held(self))
+        } else {
+            None
+        }
+    }
+    fn lock(&self) -> Held<'_, T> {
+        let me = core_tag();
+        // taken twice by one core (two guards alive in one statement) would wait for ever
+        assert!(self.owner.load(Ordering::Relaxed) != me, "screen held twice");
+        loop {
+            if let Some(h) = self.try_lock() {
+                return h;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+impl<T> core::ops::Deref for Held<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { (*self.0.v.get()).assume_init_ref() }
+    }
+}
+impl<T> core::ops::DerefMut for Held<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { (*self.0.v.get()).assume_init_mut() }
+    }
+}
+impl<T> Drop for Held<'_, T> {
+    fn drop(&mut self) {
+        self.0.owner.store(0, Ordering::Release);
+    }
+}
+
+fn core_tag() -> u8 {
+    unsafe { &*hal::pac::SIO::ptr() }.cpuid().read().bits() as u8 + 1
+}
+
+static SCREEN: Shared<Screen> = Shared::new();
+/// Commands from the buttons, for the main code to run as if typed (apart from the screen, so
+/// that identify's stop check never waits for a redraw).
+static TAPS: Shared<Vec<String>> = Shared::new();
+
+/// The screen, held until the guard goes (one at a time: never two in one statement).
+fn scr() -> Held<'static, Screen> {
+    SCREEN.lock()
+}
+fn tap_cmd(c: String) {
+    TAPS.lock().push(c);
 }
 
 impl Screen {
@@ -1678,7 +1821,6 @@ impl Screen {
             dirty: true,
             cal_raw: [(0, 0); 3],
             last_poll: 0,
-            cmds: Vec::new(),
             list: Vec::new(),
             lib: Vec::new(),
             lib_top: 0,
@@ -1699,6 +1841,8 @@ impl Screen {
             anim_at: 0,
             ident: 0,
             found: None,
+            refresh: false,
+            drawn: Vec::new(),
         }
     }
 
@@ -1712,7 +1856,8 @@ impl Screen {
         }
         self.decoding = on;
         self.last_s = u64::MAX;
-        self.service();
+        // the Settings page's "(changes apply after this decode)" note
+        self.refresh |= self.page == Page::Settings;
     }
 
     /// `s` at (x, y), padded to `cols` characters.
@@ -1770,8 +1915,120 @@ impl Screen {
     }
 
     /// The whole page, after a clear.
+    /// The Settings page's buttons and whether each is lit.
+    fn set_state(&self) -> Vec<(Btn, bool)> {
+        let (p, sub) = (self.sel.period, self.sel.sub());
+        set_btns(&self.sel, self.found.as_ref().map(|f| f.0))
+            .into_iter()
+            .map(|b| {
+                let on = match b.5 {
+                    Act::Fam(f) => f == self.sel.fam,
+                    Act::Period(x) => x == p,
+                    Act::Sub(x) => x == sub,
+                    Act::Cw => self.cw,
+                    Act::Identify => self.ident > 0,
+                    _ => false,
+                };
+                (b, on)
+            })
+            .collect()
+    }
+
+    /// The AP messages page's rows and the note under them; `clear` first paints over the rows'
+    /// area (after a scroll, a delete or a change of colour all round).
+    fn draw_exp_rows(&mut self, clear: bool) {
+        if clear {
+            self.lcd.fill_rect(0, EXP_ROW_Y as u16, 392, (EXP_ROWS as i32 * EXP_ROW_PITCH) as u16, BG);
+        }
+        for i in 0..EXP_ROWS {
+            let Some((m, used)) = self.lib.get(self.lib_top + i).cloned() else { break };
+            let bg = if self.deleting { BTN_DEL } else if used { BTN_ON } else { BTN };
+            self.button_at(10, EXP_ROW_Y + i as i32 * EXP_ROW_PITCH, 380, 40, &m, bg, true);
+        }
+        if self.lib.is_empty() {
+            self.text_at(30, 140, "None yet: tap Add to type one", FG, BG, 29);
+        }
+        let note = if !self.note.is_empty() {
+            self.note.clone()
+        } else if self.deleting {
+            String::from("Tap one to delete it")
+        } else {
+            format!("{} of 3 in use", self.lib_in_use())
+        };
+        self.text_at(270, 286, &note, FG, BG, 20);
+    }
+
+    /// Only what changed: on the Settings page, a row whose buttons moved, came or went is painted
+    /// over and drawn again, and otherwise only the buttons whose lit state changed are drawn; on
+    /// the AP messages page, the rows and the note.  A command that only repeats what a tap already
+    /// showed draws nothing.
+    fn refresh_page(&mut self) {
+        self.refresh = false;
+        let t = timer_us();
+        match self.page {
+            Page::Settings => {
+                let new = self.set_state();
+                // the rows: top bar, mode, period, submode, bottom (by their y)
+                let mut rows: Vec<i32> = new.iter().chain(self.drawn.iter()).map(|(b, _)| b.1).collect();
+                rows.sort_unstable();
+                rows.dedup();
+                for y in rows {
+                    let old_row: Vec<&Btn> = self.drawn.iter().filter(|(b, _)| b.1 == y).map(|(b, _)| b).collect();
+                    let new_row: Vec<(Btn, bool)> = new.iter().filter(|(b, _)| b.1 == y).cloned().collect();
+                    let same_layout = old_row.len() == new_row.len() && old_row.iter().zip(new_row.iter()).all(|(o, (n, _))| *o == n);
+                    if same_layout {
+                        for (b, on) in new_row.iter() {
+                            if !self.drawn.iter().any(|(o, was)| o == b && was == on) {
+                                self.button(b, *on);
+                            }
+                        }
+                    } else {
+                        // the row's height: its tallest button, old or new
+                        let h = old_row.iter().map(|b| b.3).chain(new_row.iter().map(|(b, _)| b.3)).max().unwrap_or(0);
+                        self.lcd.fill_rect(0, y as u16, self.lcd.width(), h as u16, BG);
+                        self.set_row_label(y);
+                        for (b, on) in new_row.iter() {
+                            self.button(b, *on);
+                        }
+                    }
+                }
+                self.drawn = new;
+                let note = if self.decoding { "(changes apply after this decode)" } else { "" };
+                self.text_at(10, 298, note, FG, BG, 33);
+            }
+            Page::Expect => {
+                self.button(&EXP_BTNS[4], self.deleting);
+                self.draw_exp_rows(true);
+            }
+            _ => {}
+        }
+        let us = (timer_us() - t) as u32;
+        self.draw_max_us = self.draw_max_us.max(us);
+        if self.decoding {
+            self.dec_draw_us += us;
+        }
+    }
+
+    /// The Settings page's text in the row at `y` (after the row was painted over).
+    fn set_row_label(&mut self, y: i32) {
+        let ty = (SET_ROW_H - 20) / 2;
+        if y == 0 {
+            self.text_at(10, 12, "Settings", FG, BG, 8);
+        } else if y == SET_MODE_Y {
+            self.text_at(10, y + ty, "Mode", FG, BG, 4);
+        } else if y == SET_PERIOD_Y {
+            self.text_at(10, y + ty, "Period", FG, BG, 6);
+            if self.sel.fam != Family::Q65 {
+                self.text_at(130, y + ty, "1 minute", FG, BG, 8);
+            }
+        } else if y == SET_SUB_Y && self.sel.fam.submodes() > 0 {
+            self.text_at(10, y + ty, "Submode", FG, BG, 7);
+        }
+    }
+
     fn redraw(&mut self) {
         self.dirty = false;
+        self.refresh = false;
         let (w, h) = (self.lcd.width(), self.lcd.height());
         self.lcd.fill_rect(0, 0, w, h, if self.page == Page::Main { Rgb565::BLACK } else { BG });
         self.shown = [(String::new(), Rgb565::BLACK), (String::new(), Rgb565::BLACK)];
@@ -1798,17 +2055,9 @@ impl Screen {
                 if self.sel.fam.submodes() > 0 {
                     self.text_at(10, SET_SUB_Y + ty, "Submode", FG, BG, 7);
                 }
-                let (p, sub) = (self.sel.period, self.sel.sub());
-                for b in set_btns(&self.sel, self.found.as_ref().map(|f| f.0)).iter() {
-                    let on = match b.5 {
-                        Act::Fam(f) => f == self.sel.fam,
-                        Act::Period(x) => x == p,
-                        Act::Sub(x) => x == sub,
-                        Act::Cw => self.cw,
-                        Act::Identify => self.ident > 0,
-                        _ => false,
-                    };
-                    self.button(b, on);
+                self.drawn = self.set_state();
+                for (b, on) in self.drawn.clone().iter() {
+                    self.button(b, *on);
                 }
             }
             Page::Expect => {
@@ -1817,22 +2066,7 @@ impl Screen {
                     let on = b.5 == Act::Delete && self.deleting;
                     self.button(b, on);
                 }
-                for i in 0..EXP_ROWS {
-                    let Some((m, used)) = self.lib.get(self.lib_top + i).cloned() else { break };
-                    let bg = if self.deleting { BTN_DEL } else if used { BTN_ON } else { BTN };
-                    self.button_at(10, EXP_ROW_Y + i as i32 * EXP_ROW_PITCH, 380, 40, &m, bg, true);
-                }
-                if self.lib.is_empty() {
-                    self.text_at(30, 140, "None yet: tap Add to type one", FG, BG, 29);
-                }
-                let note = if !self.note.is_empty() {
-                    self.note.clone()
-                } else if self.deleting {
-                    String::from("Tap one to delete it")
-                } else {
-                    format!("{} of 3 in use", self.lib_in_use())
-                };
-                self.text_at(270, 286, &note, FG, BG, 20);
+                self.draw_exp_rows(false);
             }
             Page::Keys => {
                 for b in key_btns().iter() {
@@ -1888,6 +2122,8 @@ impl Screen {
         }
         if self.dirty {
             self.redraw();
+        } else if self.refresh {
+            self.refresh_page();
         }
         self.tick();
         self.animate(now);
@@ -1932,7 +2168,7 @@ impl Screen {
                 self.page = Page::Cal(n + 1);
             } else if let Some(c) = Cal::from_taps(&self.cal_raw, self.rot) {
                 self.cal = Some(c);
-                self.cmds.push(format!("cal {} {} {} {} {} {}", c.rot, c.swap as u8, c.x_lo, c.x_hi, c.y_lo, c.y_hi));
+                tap_cmd(format!("cal {} {} {} {} {} {}", c.rot, c.swap as u8, c.x_lo, c.x_hi, c.y_lo, c.y_hi));
                 self.page = Page::Settings;
             } else {
                 self.page = Page::Cal(0); // made no sense: again
@@ -1970,6 +2206,7 @@ impl Screen {
             return;
         };
         self.note.clear();
+        let page0 = self.page;
         match act {
             Act::Menu => self.page = Page::Settings,
             Act::Back => {
@@ -1983,14 +2220,14 @@ impl Screen {
             Act::Row(i) => {
                 let n = self.lib_top + i as usize;
                 if self.deleting {
-                    self.cmds.push(format!("e-{}", n + 1));
+                    tap_cmd(format!("e-{}", n + 1));
                     self.lib.remove(n);
                     self.deleting = false;
                     self.lib_top = self.lib_top.min(self.lib.len().saturating_sub(EXP_ROWS));
                 } else if !self.lib[n].1 && self.lib_in_use() >= 3 {
                     self.note = String::from("3 in use already");
                 } else {
-                    self.cmds.push(format!("e{}", n + 1));
+                    tap_cmd(format!("e{}", n + 1));
                     self.lib[n].1 = !self.lib[n].1;
                 }
             }
@@ -2031,7 +2268,7 @@ impl Screen {
                 } else {
                     // in use at once if there is room
                     let used = self.lib_in_use() < 3;
-                    self.cmds.push(format!("{}{}", if used { "x" } else { "e+" }, m));
+                    tap_cmd(format!("{}{}", if used { "x" } else { "e+" }, m));
                     self.lib.push((m, used));
                     self.lib_top = self.lib.len().saturating_sub(EXP_ROWS);
                     self.page = Page::Expect;
@@ -2043,11 +2280,11 @@ impl Screen {
             }
             Act::Fam(f) => {
                 self.sel.fam = f;
-                self.cmds.push(format!("m{}", self.sel.name()));
+                tap_cmd(format!("m{}", self.sel.name()));
             }
             Act::Period(p) => {
                 self.sel.period = p;
-                self.cmds.push(format!("m{}", self.sel.name()));
+                tap_cmd(format!("m{}", self.sel.name()));
             }
             Act::Sub(s) => {
                 if self.sel.fam == Family::Q65 {
@@ -2055,28 +2292,33 @@ impl Screen {
                 } else {
                     self.sel.jsub = s;
                 }
-                self.cmds.push(format!("m{}", self.sel.name()));
+                tap_cmd(format!("m{}", self.sel.name()));
             }
-            Act::Flip => self.cmds.push(String::from("r")),
+            Act::Flip => tap_cmd(String::from("r")),
             Act::Calibrate => self.page = Page::Cal(0),
             // the time of the tap, as a decode may hold up the command for a while; the clock line
             // shows the new time at once
             Act::Zero => {
-                self.cmds.push(format!("z {}", timer_us()));
+                tap_cmd(format!("z {}", timer_us()));
                 self.last_s = u64::MAX;
             }
             Act::Cw => {
                 self.cw = !self.cw;
-                self.cmds.push(String::from(if self.cw { "w1" } else { "w0" }));
+                tap_cmd(String::from(if self.cw { "w1" } else { "w0" }));
             }
-            Act::Identify => self.cmds.push(String::from("id")),
+            Act::Identify => tap_cmd(String::from("id")),
             Act::UseFound => {
                 if let Some((_, cmds)) = self.found.take() {
-                    self.cmds.extend(cmds);
+                    TAPS.lock().extend(cmds);
                 }
             }
         }
-        self.dirty = true;
+        // the same page: only what changed (Flip turns the whole picture)
+        if self.page == page0 && matches!(self.page, Page::Settings | Page::Expect) && act != Act::Flip {
+            self.refresh = true;
+        } else {
+            self.dirty = true;
+        }
     }
 
     /// Once a second on the main page: the clock, the time source, the period bar.
@@ -2404,10 +2646,14 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
 }
 
 fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
+    let draw = {
+        let s = scr();
+        (s.draw_max_us, s.last_dec_draw_us)
+    };
     b.print(&format!(
         "-- display: longest update {:.1} ms; {:.0} ms of drawing during the last decode",
-        b.screen.draw_max_us as f32 / 1000.0,
-        b.screen.last_dec_draw_us as f32 / 1000.0
+        draw.0 as f32 / 1000.0,
+        draw.1 as f32 / 1000.0
     ));
     let (clock, isr, cnt) = with_rx(|r| (r.clock, r.isr_max_us, r.isr_count));
     let now = timer_us();
@@ -2540,7 +2786,7 @@ fn print_rx(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::RxResult, drop
             ),
             if r.template { Rgb565::YELLOW } else { Rgb565::GREEN },
         );
-        b.screen.add(line, c);
+        scr().add(line, c);
     }
 }
 
@@ -2577,7 +2823,7 @@ fn print_jt(b: &mut Board, st: &Settings, d: &Done, r: Option<&q65bench::modes::
             "{}{}  {:.0} Hz  dt {:.2} s  snr {:.1} dB{}",
             head, x.text, x.freq_hz, x.dt_s, x.snr_db, tail
         ));
-        b.screen.add(
+        scr().add(
             format!("{} {:<22.22} {:>4.0} {:>+5.1} {:>3.0}", tm, x.text, x.freq_hz, x.dt_s, x.snr_db),
             Rgb565::GREEN,
         );
@@ -2586,7 +2832,7 @@ fn print_jt(b: &mut Board, st: &Settings, d: &Done, r: Option<&q65bench::modes::
 
 /// After identify (done or stopped): back to the receiver's own captures if it was running.
 /// Returns whether it is running.
-fn resume(b: &mut Board, st: &Settings, was_running: bool) -> bool {
+fn resume(_b: &mut Board, st: &Settings, was_running: bool) -> bool {
     with_rx(|r| {
         r.once = false;
         if was_running {
@@ -2599,9 +2845,12 @@ fn resume(b: &mut Board, st: &Settings, was_running: bool) -> bool {
             r.state = RecState::Idle;
         }
     });
-    b.screen.ident = 0;
-    b.screen.last_s = u64::MAX;
-    b.screen.dirty |= b.screen.page == Page::Settings;
+    {
+        let mut s = scr();
+        s.ident = 0;
+        s.last_s = u64::MAX;
+        s.refresh = true;
+    }
     was_running
 }
 
@@ -2632,23 +2881,26 @@ fn print_id(b: &mut Board, st: &Settings, d: &Done, r: &q65bench::identify::IdRe
                 cmds.push(format!("f{:.0} {:.0}", lo, lo + w));
             }
             b.print(&format!("-- to use it: {}   (or Use {} on the Settings page)", cmds.join("  then  "), f.mode));
-            b.screen.add(
+            scr().add(
                 format!("{} {:<22.22} {:>4.0} {:>+5.1} {:>3.0}", tm, format!("{} {}", f.mode, f.text), f.freq_hz, f.dt_s, f.snr_db),
                 Rgb565::YELLOW,
             );
             // (a few bytes kept for good each time: identify is run now and then)
             let label: &'static str = alloc::boxed::Box::leak(format!("Use {}", f.mode).into_boxed_str());
-            b.screen.found = Some((label, cmds));
-            b.screen.dirty |= b.screen.page == Page::Settings;
+            {
+                let mut s = scr();
+                s.found = Some((label, cmds));
+                s.refresh = true;
+            }
         }
         (None, Some(c)) => {
             b.print(&format!("ID {} no mode decoded; CW: {}  {:.0} Hz  {:.0} wpm{}", tm, c.text, c.mark_hz, c.wpm, tail));
-            b.screen.add(format!("{} {:<22.22} {:>4.0} {:>5} {:>3.0}", tm, format!("Identify: CW {}", c.text), c.mark_hz, "CW", c.snr_db), Rgb565::YELLOW);
+            scr().add(format!("{} {:<22.22} {:>4.0} {:>5} {:>3.0}", tm, format!("Identify: CW {}", c.text), c.mark_hz, "CW", c.snr_db), Rgb565::YELLOW);
         }
         (None, None) => {
             let what = if r.stopped { "stopped" } else if r.signal.is_none() { "no signal stands out" } else { "nothing decoded" };
             b.print(&format!("ID {} not identified: {}{}", tm, what, tail));
-            b.screen.add(format!("{} Identify: {}", tm, what), Rgb565::RED);
+            scr().add(format!("{} Identify: {}", tm, what), Rgb565::RED);
         }
     }
 }
@@ -2678,7 +2930,7 @@ fn print_cw(b: &mut Board, d: &Done, x: &q65bench::cw::CwResult, ms: u32) {
     let mut tm = String::new();
     let _ = hms(d.utc_s * 1_000_000, &mut tm);
     tm.truncate(8);
-    b.screen.add(format!("{} {:<22.22} {:>4.0} {:>5} {:>3.0}", tm, x.text, x.mark_hz, "CW", x.snr_db), Rgb565::CYAN);
+    scr().add(format!("{} {:<22.22} {:>4.0} {:>5} {:>3.0}", tm, x.text, x.mark_hz, "CW", x.snr_db), Rgb565::CYAN);
 }
 
 #[hal::entry]
@@ -2700,7 +2952,7 @@ fn main() -> ! {
     .unwrap();
     let timer = hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks);
 
-    let sio = hal::Sio::new(pac.SIO);
+    let mut sio = hal::Sio::new(pac.SIO);
     let pins = hal::gpio::Pins::new(pac.IO_BANK0, pac.PADS_BANK0, sio.gpio_bank0, &mut pac.RESETS);
     let _led_pin = pins.gpio25.into_push_pull_output();
     // Pico 2: GPIO23 high puts the SMPS in PWM mode (less supply ripple into the ADC)
@@ -2767,7 +3019,9 @@ fn main() -> ! {
         .unwrap()
         .device_class(2)
         .build();
-    let mut b = Board { usb, serial, screen: Screen::new(lcd), typed: String::new(), later: Vec::new(), identifying: false, stopping: false, stop_at: 0 };
+    SCREEN.init(Screen::new(lcd));
+    TAPS.init(Vec::new());
+    let mut b = Board { usb, serial, typed: String::new(), later: Vec::new(), identifying: false, stopping: false, stop_at: 0 };
 
     start_adc_dma();
     unsafe {
@@ -2846,15 +3100,31 @@ fn main() -> ! {
     if let Some(p) = st.ppm {
         with_rx(|r| r.clock.set_rate(p as f64));
     }
-    b.screen.sel = st.sel();
-    b.screen.cw = st.cw;
-    b.screen.auto = st.auto;
-    b.screen.rot = st.rot;
-    b.screen.cal = st.cal;
+    {
+        let mut s = scr();
+        s.sel = st.sel();
+        s.cw = st.cw;
+        s.auto = st.auto;
+        s.rot = st.rot;
+        s.cal = st.cal;
+    }
     // the AP messages: those in flash until EXPECT.TXT is read
     let mut lib: Vec<(String, bool)> = st.expect.iter().map(|e| (e.0.clone(), true)).collect();
-    b.screen.lib = lib.clone();
-    b.screen.redraw();
+    {
+        let mut s = scr();
+        s.lib = lib.clone();
+        s.redraw();
+    }
+    // from here core 1 runs the screen
+    {
+        let mut mc = hal::multicore::Multicore::new(&mut pac.PSM, &mut pac.PPB, &mut sio.fifo);
+        let cores = mc.cores();
+        if cores[1].spawn(CORE1_STACK.take().unwrap(), core1_main).is_ok() {
+            CORE1_UP.store(true, Ordering::Release);
+        } else {
+            b.print("!! core 1 did not start: the screen is not running");
+        }
+    }
     let mut running = false;
     let mut said_waiting = false;
     let mut metering = false;
@@ -2908,10 +3178,12 @@ fn main() -> ! {
                     },
                     Err(e) => b.print(&format!("!! {} not read: {}", LIB_FILE, e)),
                 }
-                b.screen.lib = lib.clone();
-                if b.screen.page == Page::Expect {
-                    b.screen.dirty = true;
+                let mut s = scr();
+                s.lib = lib.clone();
+                if s.page == Page::Expect {
+                    s.dirty = true;
                 }
+                drop(s);
             }
         }
 
@@ -2951,8 +3223,11 @@ fn main() -> ! {
                 };
                 wr().busy = Some(d.slot);
                 led(true);
-                b.screen.ident = 2;
-                b.screen.set_decoding(true);
+                {
+                    let mut s = scr();
+                    s.ident = 2;
+                    s.set_decoding(true);
+                }
                 b.print("-- identify: trying the modes on the minute (a few minutes; id or the Identify button stops it)");
                 let src = SdPcm::new(d.slot * SLOT_BYTES, d.bytes as usize / 2);
                 let mut store = SdStore { ncols: 0, nrows: 0, dropped: Cell::new(0) };
@@ -2961,7 +3236,7 @@ fn main() -> ! {
                 (b.identifying, b.stopping) = (false, false);
                 wr().busy = None;
                 led(false);
-                b.screen.set_decoding(false);
+                scr().set_decoding(false);
                 running = resume(&mut b, &st, was_running);
                 print_id(&mut b, &st, &d, &r);
                 wr().keep = Some(d.slot);
@@ -2970,7 +3245,7 @@ fn main() -> ! {
             }
             wr().busy = Some(d.slot);
             led(true);
-            b.screen.set_decoding(true);
+            scr().set_decoding(true);
             // (PI4: the CW ID is read every minute instead, after the PI4 frame)
             if st.cw && st.fam != Family::Pi4 && (d.utc_s / d.period as i64) % 2 == cw_parity {
                 let t0 = timer_us();
@@ -2981,7 +3256,7 @@ fn main() -> ! {
                     print_cw(&mut b, &d, x, ms);
                     wr().busy = None;
                     led(false);
-                    b.screen.set_decoding(false);
+                    scr().set_decoding(false);
                     last = Some(d);
                     continue;
                 }
@@ -3001,7 +3276,7 @@ fn main() -> ! {
                 });
                 wr().busy = None;
                 led(false);
-                b.screen.set_decoding(false);
+                scr().set_decoding(false);
                 print_jt(&mut b, &st, &d, r.as_ref());
                 if let Some((Some(x), ms)) = &cw {
                     print_cw(&mut b, &d, x, *ms);
@@ -3024,7 +3299,7 @@ fn main() -> ! {
             let r = decode_rx(&mut b, &src, &mut store, &cfg);
             wr().busy = None;
             led(false);
-            b.screen.set_decoding(false);
+            scr().set_decoding(false);
             print_rx(&mut b, &st, &d, &r, store.dropped.get());
             if r.decoded.is_some() {
                 cw_parity = (d.utc_s / d.period as i64 + 1) % 2;
@@ -3060,14 +3335,16 @@ fn main() -> ! {
             }
         }
 
-        if b.screen.running != running {
-            b.screen.running = running;
-            b.screen.last_s = u64::MAX;
-            if b.screen.page == Page::Settings {
-                b.screen.dirty = true;
+        {
+            let mut s = scr();
+            if s.running != running {
+                s.running = running;
+                s.last_s = u64::MAX;
+                if s.page == Page::Settings {
+                    s.dirty = true;
+                }
             }
         }
-        b.screen.service();
 
         // heartbeat: one flash every 2 s, two while running
         let ph = now % 2_000_000;
@@ -3082,7 +3359,7 @@ fn main() -> ! {
         let mut buf = [0u8; 64];
         let n = b.serial.read(&mut buf).unwrap_or(0);
         // the touch screen's buttons give the same commands as the serial port
-        let mut cmds: Vec<(String, u64)> = b.later.drain(..).chain(b.screen.cmds.drain(..)).map(|c| (c, timer_us())).collect();
+        let mut cmds: Vec<(String, u64)> = b.later.drain(..).chain(core::mem::take(&mut *TAPS.lock())).map(|c| (c, timer_us())).collect();
         if !b.typed.is_empty() {
             line.push_str(&core::mem::take(&mut b.typed));
         }
@@ -3095,6 +3372,8 @@ fn main() -> ! {
             }
             cmds.push((core::mem::take(&mut line), timer_us()));
         }
+        // settings changed by this batch: shown and saved once, after it
+        let mut batch_changed = false;
         for (cmd, t_rx) in cmds {
             let cmd = cmd.trim();
             // commands that also work while running
@@ -3182,10 +3461,13 @@ fn main() -> ! {
                             r.state = RecState::Idle;
                         }
                     });
-                    b.screen.ident = 1;
-                    b.screen.found = None;
-                    b.screen.last_s = u64::MAX;
-                    b.screen.dirty |= b.screen.page == Page::Settings;
+                    {
+                        let mut s = scr();
+                        s.ident = 1;
+                        s.found = None;
+                        s.last_s = u64::MAX;
+                        s.refresh = true;
+                    }
                     b.print("-- identify: the next whole minute is captured, then every mode, period and submode is tried on it");
                     b.print("   (a few minutes; id or the Identify button stops it; the receiver carries on afterwards)");
                 }
@@ -3254,8 +3536,11 @@ fn main() -> ! {
                 changed = true;
                 running = false;
                 if ident.take().is_some() {
-                    b.screen.ident = 0;
-                    b.screen.dirty |= b.screen.page == Page::Settings;
+                    {
+                        let mut s = scr();
+                        s.ident = 0;
+                        s.refresh = true;
+                    }
                     b.print("-- identify stopped");
                 }
                 with_rx(|r| {
@@ -3376,7 +3661,7 @@ fn main() -> ! {
                 if v.len() == 6 && (v[0] == 1 || v[0] == 3) && v[3] != v[2] && v[5] != v[4] {
                     let c = Cal { rot: v[0] as u8, swap: v[1] == 1, x_lo: v[2], x_hi: v[3], y_lo: v[4], y_hi: v[5] };
                     st.cal = Some(c);
-                    b.screen.cal = Some(c);
+                    scr().cal = Some(c);
                     changed = true;
                     b.print(&format!("-- touch calibrated: {:?}", c));
                 } else {
@@ -3395,9 +3680,12 @@ fn main() -> ! {
                 ));
             } else if cmd == "r" {
                 st.rot = if st.rot == 3 { 1 } else { 3 };
-                b.screen.rot = st.rot;
-                b.screen.lcd.set_rotation(st.rot);
-                b.screen.redraw();
+                {
+                    let mut s = scr();
+                    s.rot = st.rot;
+                    s.lcd.set_rotation(st.rot);
+                    s.redraw();
+                }
                 changed = true;
                 b.print(&format!("-- display rotation {}", st.rot));
             } else if cmd == "l" {
@@ -3426,24 +3714,30 @@ fn main() -> ! {
                     b.print(&format!("!! no SD card: the list is not kept in {} (those in use are kept in flash)", LIB_FILE));
                 }
                 // (the screen has made the change itself when it came from a tap)
-                if b.screen.lib != lib {
-                    b.screen.lib = lib.clone();
-                    if b.screen.page == Page::Expect {
-                        b.screen.lib_top = b.screen.lib_top.min(lib.len().saturating_sub(EXP_ROWS));
-                        b.screen.dirty = true;
+                let mut s = scr();
+                if s.lib != lib {
+                    s.lib = lib.clone();
+                    if s.page == Page::Expect {
+                        s.lib_top = s.lib_top.min(lib.len().saturating_sub(EXP_ROWS));
+                        s.dirty = true;
                     }
                 }
             }
-            if changed {
-                b.screen.sel = st.sel();
-                b.screen.cw = st.cw;
-                b.screen.auto = st.auto;
-                b.screen.last_s = u64::MAX;
-                if b.screen.page == Page::Settings {
-                    b.screen.dirty = true;
-                }
+            batch_changed |= changed;
+        }
+        if batch_changed {
+            // taps have shown their changes already (and taps made since are still to come):
+            // the screen is told only of changes typed, or from identify's Use button
+            let mut s = scr();
+            if TAPS.lock().is_empty() && (s.sel != st.sel() || s.cw != st.cw || s.auto != st.auto) {
+                s.sel = st.sel();
+                s.cw = st.cw;
+                s.auto = st.auto;
+                s.last_s = u64::MAX;
+                s.refresh = true;
             }
-            if changed && st.save() {
+            drop(s);
+            if st.save() {
                 b.print("-- settings saved in flash");
             }
         }

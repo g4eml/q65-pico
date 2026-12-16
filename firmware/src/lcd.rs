@@ -10,8 +10,12 @@
 //! format as it left them.  Each display transfer, made only between card operations, waits for
 //! the bus to go idle, saves the clock and format registers, sets its own, and afterwards empties
 //! the receive FIFO and puts them back (as the board's C++ `Bus_SPI_Shared` does).
+//!
+//! The display and touch controller are run by core 1 and the card by core 0, so each display
+//! transfer and each card operation holds [`bus_lock`] (one card operation is many SPI calls).
 
 use core::convert::Infallible;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::Rectangle;
@@ -51,6 +55,45 @@ fn tx(b: u8) {
     s.sspdr().write(|w| unsafe { w.bits(b as u32) });
 }
 
+/// Owner of SPI1 (0 free, else core number + 1) and how many times it has taken it.
+static BUS_OWNER: AtomicU8 = AtomicU8::new(0);
+static BUS_DEPTH: AtomicU32 = AtomicU32::new(0);
+
+fn core_tag() -> u8 {
+    unsafe { &*hal::pac::SIO::ptr() }.cpuid().read().bits() as u8 + 1
+}
+
+/// Take SPI1 for this core, waiting while the other core has it (may be taken again by the same
+/// core; each take needs a [`bus_unlock`]).
+pub fn bus_lock() {
+    let me = core_tag();
+    if BUS_OWNER.load(Ordering::Acquire) != me {
+        while BUS_OWNER.compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+    }
+    BUS_DEPTH.fetch_add(1, Ordering::Relaxed);
+}
+pub fn bus_unlock() {
+    if BUS_DEPTH.fetch_sub(1, Ordering::Relaxed) == 1 {
+        BUS_OWNER.store(0, Ordering::Release);
+    }
+}
+
+/// SPI1 held by this core until dropped.
+pub struct BusGuard(());
+impl BusGuard {
+    pub fn new() -> Self {
+        bus_lock();
+        BusGuard(())
+    }
+}
+impl Drop for BusGuard {
+    fn drop(&mut self) {
+        bus_unlock();
+    }
+}
+
 /// One transfer to the display (or the touch controller): the SPI set for it and its CS low, all
 /// put back when dropped.
 struct Xfer {
@@ -63,6 +106,7 @@ impl Xfer {
         Self::to(PIN_CS, LCD_CPSR)
     }
     fn to(cs: u32, cpsr: u32) -> Self {
+        bus_lock();
         let s = spi();
         wait_idle();
         let x = Xfer { cr0: s.sspcr0().read().bits(), cpsr: s.sspcpsr().read().bits(), cs };
@@ -93,6 +137,7 @@ impl Drop for Xfer {
         s.sspicr().write(|w| unsafe { w.bits(3) }); // receive overrun / timeout
         s.sspcpsr().write(|w| unsafe { w.bits(self.cpsr) });
         s.sspcr0().write(|w| unsafe { w.bits(self.cr0) });
+        bus_unlock();
     }
 }
 
@@ -201,13 +246,21 @@ impl Lcd {
         if w == 0 || h == 0 {
             return;
         }
-        let x = Xfer::new();
-        Self::window(&x, x0, y0, x0 + w - 1, y0 + h - 1);
+        // a few rows at a time (about 1.5 ms for the full width), letting the card in between
+        const ROWS: u16 = 16;
         let (r, g, b) = (c.r() << 3, c.g() << 2, c.b() << 3);
-        for _ in 0..w as u32 * h as u32 {
-            tx(r);
-            tx(g);
-            tx(b);
+        let mut y = y0;
+        while y < y0 + h {
+            let n = ROWS.min(y0 + h - y);
+            let x = Xfer::new();
+            Self::window(&x, x0, y, x0 + w - 1, y + n - 1);
+            for _ in 0..w as u32 * n as u32 {
+                tx(r);
+                tx(g);
+                tx(b);
+            }
+            drop(x);
+            y += n;
         }
     }
 }

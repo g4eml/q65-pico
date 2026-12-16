@@ -382,8 +382,14 @@ The board's ILI9488 320 x 480 LCD (as its LovyanGFX setup: SPI1 shared with the 
 GPIO9, DC GPIO8, RST GPIO15, backlight GPIO18; touch controller CS GPIO16, held high) runs in
 landscape, 48 x 16 characters of 10 x 20 (`firmware/src/lcd.rs`, drawn with `embedded-graphics`,
 18-bit colour at 37.5 MHz). Each display transfer saves SPI1's clock and format, sets its own, and
-puts the card's back afterwards, as the board's C++ `Bus_SPI_Shared` does; it draws only between
-card operations. The screen shows:
+puts the card's back afterwards, as the board's C++ `Bus_SPI_Shared` does. The screen runs on the
+RP2350's second core (core 1): touch, the clock rows, the animation and every redraw, so taps get
+an answer at once even in the middle of a decode, which runs on core 0. The two cores share SPI1
+through a lock (`lcd::bus_lock`): each display transfer and each whole card operation holds it, and a
+large fill lets the card in every 16 rows. The main code changes what the screen shows under a
+short-lived lock and leaves the drawing to core 1; button commands come back through a queue of
+their own. Before the settings are written to flash, core 1 is parked in a loop in RAM (it would
+otherwise be reading its code from the flash being written). The screen shows:
 
 - the UTC time, the mode and the state (Capturing, Decoding, Waiting — for the time — or Halted), with
   a light running to and fro beside Decoding while a decode is under way;
@@ -401,7 +407,8 @@ also during a decode: about 2% of the decode time (304 ms in a 13.5 s decode).
 Touch (XPT2046, `firmware/src/touch.rs`, the filtering of the board's C++ `Touch_XPT2046_Filtered`:
 7 samples, medians, a pressure threshold, 50 ms hold) is read every 30 ms, about 0.2 ms each time,
 at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; the selected buttons
-green): mode Q65 / JT4 / JT65 / PI4, period 15 / 30 / 60 s (Q65 only), submode (A to E for Q65,
+green; a tap redraws only the buttons that changed, a row whose buttons change, or the AP messages
+list): mode Q65 / JT4 / JT65 / PI4, period 15 / 30 / 60 s (Q65 only), submode (A to E for Q65,
 A to G for JT4, A to C for JT65, none for PI4), CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), AP messages (the
 AP messages page, above), Identify (as `id`; [Identify](#identify)), Use … (after an identify
 result), and Back. The buttons send
@@ -435,7 +442,7 @@ is counted as WSJT-X and the radio app count it, from the TX start (0.5 s into a
 How it fits: RAM holds the decoder's heap (220 KiB), a 160 KiB audio queue, the 16 KiB DMA ring at
 the top of RAM and the stack. A 2 ms timer interrupt filters the ADC samples and, from each UTC
 period boundary, puts the period's audio in the queue; only the main code touches the card. It
-moves the queue into a slot of `Q65AUDIO.PCM` (through the FAT code) between decoder steps and
+(core 0's) moves the queue into a slot of `Q65AUDIO.PCM` (through the FAT code) between decoder steps and
 whenever the decoder calls back, and decodes each finished slot while the next period is queued and
 written. The queue holds 10 s, far more than the decoder's longest stretch without a callback (a
 belief-propagation run, about 1.9 s) plus the card's own write delays. The decoder reads the audio,
