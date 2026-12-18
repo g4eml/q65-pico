@@ -39,6 +39,8 @@
 //!   z             set the clock to 00:00:00 by hand (today's date if it had one; also a settings button)
 //!   i             status: settings, clock, SD card, capture and memory figures
 //!   d             send the last capture: `DATA <bytes> <unix s>`, the bytes, `END`
+//!   ds            save the last capture on the card as DDHHMMSS.WAV (UTC day and start time; also
+//!                 the Settings page's Save audio button)
 //!   l             level meter once a second (Enter stops it)
 //!   aN            ADC input N: 0 = GPIO26 (pin 31), 1 = GPIO27 (pin 32), 2 = GPIO28 (pin 34, the default)
 //!   r             turn the LCD picture upside down
@@ -783,6 +785,58 @@ fn lib_print(b: &mut Board, lib: &[(String, bool)]) {
     for (i, (m, used)) in lib.iter().enumerate() {
         b.print(&format!("  {:>2} {} {}", i + 1, if *used { "*" } else { " " }, m));
     }
+}
+
+/// Day of the month (1..31) of a UTC time in s (the civil calendar, from days since 1970).
+fn day_of_month(utc_s: i64) -> u32 {
+    let z = utc_s.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    (doy - (153 * mp + 2) / 5 + 1) as u32
+}
+
+/// The capture `d` on the card as a WAV file, DDHHMMSS.WAV (UTC day of the month and start time),
+/// in the root folder; replaces a file of that name.  The audio queue is kept moving meanwhile.
+/// Returns the file name.
+fn save_capture(sd: &Sd, d: &Done) -> Result<String, String> {
+    let t = d.utc_s.rem_euclid(86_400);
+    let name = format!("{:02}{:02}{:02}{:02}.WAV", day_of_month(d.utc_s), t / 3600, (t / 60) % 60, t % 60);
+    let e = |e: embedded_sdmmc::Error<SdErr>| format!("{:?}", e);
+    let f = sd.vm.open_file_in_dir(sd.root, name.as_str(), FileMode::ReadWriteCreateOrTruncate).map_err(e)?;
+    let mut h = [0u8; 44];
+    let mut put = |o: usize, v: &[u8]| h[o..o + v.len()].copy_from_slice(v);
+    put(0, b"RIFF");
+    put(4, &(36 + d.bytes).to_le_bytes());
+    put(8, b"WAVEfmt ");
+    put(16, &16u32.to_le_bytes());
+    put(20, &1u16.to_le_bytes()); // PCM
+    put(22, &1u16.to_le_bytes()); // mono
+    put(24, &FS_OUT.to_le_bytes());
+    put(28, &(FS_OUT * 2).to_le_bytes());
+    put(32, &2u16.to_le_bytes());
+    put(34, &16u16.to_le_bytes());
+    put(36, b"data");
+    put(40, &d.bytes.to_le_bytes());
+    let mut r = sd.vm.write(f, &h).map_err(e);
+    let mut buf = alloc::vec![0u8; 4096];
+    let mut at = 0u32;
+    while r.is_ok() && at < d.bytes {
+        let n = (d.bytes - at).min(buf.len() as u32) as usize;
+        // pump() moves the audio file's position: seek each time
+        r = sd
+            .vm
+            .file_seek_from_start(sd.audio, d.slot * SLOT_BYTES + at)
+            .and_then(|_| sd.vm.read(sd.audio, &mut buf[..n]))
+            .and_then(|_| sd.vm.write(f, &buf[..n]))
+            .map_err(e);
+        pump();
+        at += n as u32;
+    }
+    let c = sd.vm.close_file(f).map_err(e);
+    r.and(c).map(|_| name)
 }
 
 /// What the main code knows about the queue's captures and the card.
@@ -1598,6 +1652,8 @@ enum Act {
     Ok,
     /// Identify the mode (or stop identifying).
     Identify,
+    /// Save the last capture on the card.
+    Save,
 }
 
 /// x, y, w, h, label, action
@@ -1615,6 +1671,7 @@ const SUB_LABELS: [&str; 7] = ["A", "B", "C", "D", "E", "F", "G"];
 fn set_btns(sel: &ModeSel) -> Vec<Btn> {
     let mut v: Vec<Btn> = Vec::new();
     v.push((100, 0, 120, 44, "Identify", Act::Identify));
+    v.push((230, 0, 136, 44, "Save audio", Act::Save));
     v.push((376, 0, 104, 44, "Back", Act::Back));
     for (i, f) in Family::ALL.iter().enumerate() {
         v.push((130 + i as i32 * 86, SET_MODE_Y, 80, SET_ROW_H, f.name(), Act::Fam(*f)));
@@ -2321,6 +2378,11 @@ impl Screen {
                 tap_cmd(String::from("id"));
                 self.page = Page::Main;
             }
+            Act::Save => {
+                // back to the main page, where a line says what was saved
+                tap_cmd(String::from("ds"));
+                self.page = Page::Main;
+            }
         }
         // the same page: only what changed (Flip turns the whole picture)
         if self.page == page0 && matches!(self.page, Page::Settings | Page::Expect) && act != Act::Flip {
@@ -2645,7 +2707,7 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
     b.print("  g     go: decode every period, now and from every power-up once the clock is set");
     b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
     b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
-    b.print("  i  status    d  send the last capture (di: identify's)    l  level meter    a0/a1/a2  input GPIO26/27/28");
+    b.print("  i  status    d  send the last capture (di: identify's; ds: save it on the card)    l  level meter    a0/a1/a2  input GPIO26/27/28");
     b.print("  w1/w0 CW ID on/off (all CW reading)    z  set the clock to 00:00:00 by hand");
     b.print("  id    identify an unknown beacon's mode: the next whole minute, every mode tried (id again stops)");
     b.print("  r     turn the display picture upside down    (the touch screen's Menu button does most of this too)");
@@ -3543,6 +3605,40 @@ fn main() -> ! {
                     }
                     b.print("-- identify: the next whole minute is captured, then every mode, period and submode is tried on it");
                     b.print("   (a few minutes; id or the Identify button stops it; the receiver carries on afterwards)");
+                }
+                continue;
+            }
+            if cmd == "ds" {
+                let t0 = timer_us();
+                match (last, sd()) {
+                    (Some(d), Some(sd)) => {
+                        wr().busy = Some(d.slot);
+                        let r = save_capture(sd, &d);
+                        wr().busy = None;
+                        let mut tm = String::new();
+                        let _ = hms(d.utc_s * 1_000_000, &mut tm);
+                        tm.truncate(8);
+                        match r {
+                            Ok(name) => {
+                                let secs = (timer_us() - t0) as f32 / 1e6;
+                                b.print(&format!("-- saved the {} capture as {} ({} KB, {:.1} s)", tm, name, d.bytes / 1024, secs));
+                                scr().add(format!("{} audio saved: {}", tm, name), Rgb565::YELLOW);
+                            }
+                            Err(e) => {
+                                sd_error("save", &e);
+                                b.print(&format!("?? saving the {} capture failed: {}", tm, e));
+                                scr().add(format!("{} audio not saved: {:.24}", tm, e), Rgb565::RED);
+                            }
+                        }
+                    }
+                    (None, _) => {
+                        b.print("?? no capture yet");
+                        scr().add(String::from("No capture to save yet"), Rgb565::RED);
+                    }
+                    (_, None) => {
+                        b.print("?? no SD card");
+                        scr().add(String::from("No SD card: audio not saved"), Rgb565::RED);
+                    }
                 }
                 continue;
             }

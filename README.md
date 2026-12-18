@@ -439,10 +439,20 @@ at 2.5 MHz on the same SPI1. Menu opens the Settings page (dark blue on cyan; th
 green; a tap redraws only the buttons that changed, a row whose buttons change, or the AP messages
 list): mode Q65 / JT4 / JT65 / PI4, period 15 / 30 / 60 s (Q65 only), submode (A to E for Q65,
 A to G for JT4, A to C for JT65, none for PI4), CW ID (as `w1` / `w0`), Flip (the display), Calibrate (the touch), AP messages (the
-AP messages page, above), Identify (as `id`; [Identify](#identify)), and Back. The buttons send
+AP messages page, above), Identify (as `id`; [Identify](#identify)), Save audio (as `ds`, below),
+and Back. The buttons send
 the serial commands (`m30B`, `w1`, `r`, `e…`, `x…`), so the settings are saved the same way; a change during a decode shows
 at once and applies after the decode. The input is not on the screen (GPIO28 unless changed by
 serial).
+
+Save audio (or `ds` by serial) saves the last capture on the card as a WAV file (8 kHz, 16-bit,
+mono) named after its UTC day of the month and start time, `DDHHMMSS.WAV` (the 22:14:00 minute on
+the 18th: `18221400.WAV`), in the root folder, for decoding on the PC (`hostcheck jt --mode JT65B
+18221400.WAV`) when the serial port is not to hand. It goes back to the main page, where a yellow
+line says what was saved (red if it was not). Tap it after the decode wanted, before the next
+period's line. The receiver carries on capturing meanwhile (the slot being copied is kept): a 51 s
+minute (796 KB) takes about 17.5 s (tested 18 Dec 2026), so a save late in a minute can start the
+next decode a few seconds late. The files' FAT dates are 1 Jan 2026 (no calendar for file times).
 
 Calibration: until there is one, the main page says "Touch the screen to calibrate it" and any touch
 starts it: three crosses (top left, top right, bottom left). The result is kept in flash (sent as
