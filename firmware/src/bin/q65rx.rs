@@ -2655,6 +2655,18 @@ fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
 }
 
 fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
+    {
+        let vsel = (unsafe { (*hal::pac::POWMAN::ptr()).vreg().read().bits() } >> 4) & 0x1f;
+        let qmi = unsafe { read_volatile(0x400d_000c as *const u32) };
+        b.print(&format!(
+            "-- CPU {} MHz, core {:.2} V, flash SCK {:.1} MHz (QMI clkdiv {}, rxdelay {})",
+            SYS_MHZ,
+            0.55 + 0.05 * vsel as f32,
+            SYS_MHZ as f32 / (qmi & 0xff) as f32,
+            qmi & 0xff,
+            (qmi >> 8) & 7
+        ));
+    }
     let draw = {
         let s = scr();
         (s.draw_max_us, s.last_dec_draw_us)
@@ -2937,6 +2949,73 @@ fn print_cw(b: &mut Board, d: &Done, x: &q65bench::cw::CwResult, ms: u32) {
     scr().add(format!("{} {:<22.22} {:>4.0} {:>5} {:>3.0}", tm, x.text, x.mark_hz, "CW", x.snr_db), Rgb565::CYAN);
 }
 
+/// System clock: PLL_SYS VCO 1500 MHz / 6 / 1 = 250 MHz (the HAL's default is 150 MHz).  clk_peri
+/// follows it (SD card and GPS UART dividers are worked out from it; the LCD's are in lcd.rs);
+/// USB and ADC stay on PLL_USB's 48 MHz, the timer on the 12 MHz crystal.
+const SYS_MHZ: u32 = 250;
+const PLL_SYS_CFG: hal::pll::PLLConfig =
+    hal::pll::PLLConfig { vco_freq: hal::fugit::HertzU32::MHz(1500), refdiv: 1, post_div1: 6, post_div2: 1 };
+/// Core voltage for it: 1.15 V (VSEL 0b01100; the default is 1.10 V).
+const CORE_VSEL: u32 = 0b01100;
+/// The clock the flash timing set up at boot was meant for (the HAL's 150 MHz).
+const BOOT_FLASH_MHZ: u32 = 150;
+
+/// Slow the flash interface's SCK and read sample delay by `num / den` (rounding up), so the
+/// flash sees no faster a clock after the system clock rises by that factor.  Runs from RAM
+/// with the flash idle (interrupts are still off at boot).
+#[inline(never)]
+#[link_section = ".data.ramfunc"]
+unsafe fn qmi_slow_down(num: u32, den: u32) {
+    const M0_TIMING: *mut u32 = 0x400d_000c as *mut u32;
+    for _ in 0..2000 {
+        cortex_m::asm::nop(); // past the chip select cooldown
+    }
+    let v = read_volatile(M0_TIMING);
+    let div = match v & 0xff {
+        0 => 256,
+        d => d,
+    };
+    let rx = (v >> 8) & 7;
+    let nd = (div * num).div_ceil(den).min(255);
+    let nr = (rx * num).div_ceil(den).min(7);
+    write_volatile(M0_TIMING, (v & !0x7ff) | (nr << 8) | nd);
+    // an uncached flash read, so the new timing is in effect before the clock rises
+    let _ = read_volatile(0x1400_0000 as *const u32);
+    cortex_m::asm::dsb();
+    cortex_m::asm::isb();
+}
+
+/// The HAL's init_clocks_and_plls, at SYS_MHZ: the core voltage and the flash timing first.
+#[allow(clippy::too_many_arguments)]
+fn init_clocks(
+    xosc_dev: hal::pac::XOSC,
+    clocks_dev: hal::pac::CLOCKS,
+    pll_sys_dev: hal::pac::PLL_SYS,
+    pll_usb_dev: hal::pac::PLL_USB,
+    powman: &hal::pac::POWMAN,
+    resets: &mut hal::pac::RESETS,
+    watchdog: &mut hal::Watchdog,
+) -> hal::clocks::ClocksManager {
+    use hal::clocks::ClocksManager;
+    use hal::pll::{common_configs::PLL_USB_48MHZ, setup_pll_blocking};
+    use hal::xosc::setup_xosc_blocking;
+    // POWMAN writes need the password in the top half; then wait for the regulator to settle
+    let v = powman.vreg().read().bits() & !(0x1f << 4) & 0xffff;
+    powman.vreg().write(|w| unsafe { w.bits(0x5afe_0000 | v | (CORE_VSEL << 4)) });
+    while powman.vreg().read().update_in_progress().bit_is_set() {}
+    for _ in 0..200_000 {
+        cortex_m::asm::nop(); // >1 ms on the boot clock
+    }
+    unsafe { qmi_slow_down(SYS_MHZ, BOOT_FLASH_MHZ) };
+    let xosc = setup_xosc_blocking(xosc_dev, XTAL_FREQ_HZ.Hz()).unwrap();
+    watchdog.enable_tick_generation((XTAL_FREQ_HZ / 1_000_000) as u16);
+    let mut clocks = ClocksManager::new(clocks_dev);
+    let pll_sys = setup_pll_blocking(pll_sys_dev, xosc.operating_frequency(), PLL_SYS_CFG, &mut clocks, resets).unwrap();
+    let pll_usb = setup_pll_blocking(pll_usb_dev, xosc.operating_frequency(), PLL_USB_48MHZ, &mut clocks, resets).unwrap();
+    clocks.init_default(&xosc, &pll_sys, &pll_usb).unwrap();
+    clocks
+}
+
 #[hal::entry]
 fn main() -> ! {
     paint_stack();
@@ -2944,16 +3023,7 @@ fn main() -> ! {
 
     let mut pac = hal::pac::Peripherals::take().unwrap();
     let mut watchdog = hal::Watchdog::new(pac.WATCHDOG);
-    let clocks = hal::clocks::init_clocks_and_plls(
-        XTAL_FREQ_HZ,
-        pac.XOSC,
-        pac.CLOCKS,
-        pac.PLL_SYS,
-        pac.PLL_USB,
-        &mut pac.RESETS,
-        &mut watchdog,
-    )
-    .unwrap();
+    let clocks = init_clocks(pac.XOSC, pac.CLOCKS, pac.PLL_SYS, pac.PLL_USB, &pac.POWMAN, &mut pac.RESETS, &mut watchdog);
     let timer = hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks);
 
     let mut sio = hal::Sio::new(pac.SIO);

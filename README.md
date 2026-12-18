@@ -1,7 +1,7 @@
 # q65-pico: Q65 receiver on the Raspberry Pi Pico 2
 
 The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (Cortex-M33,
-150 MHz, single-precision FPU), as one firmware, `q65rx.uf2`: a receiver that captures every period
+single-precision FPU; the receiver runs it at 250 MHz, see [Clock](#clock)), as one firmware, `q65rx.uf2`: a receiver that captures every period
 to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2)). Besides Q65 it decodes
 JT4, JT65 and PI4 ([JT4, JT65 and PI4](#jt4-jt65-and-pi4)), and can identify an unknown beacon's
 mode ([Identify](#identify)). (A benchmark and an audio capture firmware were removed on 16 Dec 2026;
@@ -61,6 +61,8 @@ fails.
 The synthetic captures were made with icap-sdk's `apps/q65/host/q65gen`.
 
 ## Results
+
+(These figures are at 150 MHz; the receiver now runs at 250 MHz.)
 
 Pico 2 at 150 MHz, 12 Dec 2026, with the benchmark firmware (since removed; it is in the git history
 before 16 Dec 2026). All five decodes give the same results as the PC and the IC-9700.
@@ -214,7 +216,8 @@ the like go back to Q65, which keeps its own period and submode). The decoders a
   identically with the C and the Rust, with work areas of 240 and 120 KiB. JT4 is decoded with the
   Fano decoder (no deep search), down to about −23 dB in 2500 Hz; PI4 to about −21 dB.
 - **JT65** (A–C): written in the same style (the sync tone found by a streamed correlation, then a
-  finer search in time and frequency), with the Reed-Solomon decoder of `mfsk-core` and WSJT-X's
+  finer search in time and frequency on the candidate's band filtered out and sampled at 1/16,
+  1/8 or 1/4 of the rate for A, B, C), with the Reed-Solomon decoder of `mfsk-core` and WSJT-X's
   stochastic Chase decoding of the soft symbols, down to about −23 dB. Shorthand messages (RO, RRR,
   73) and the OOO report are not decoded. A word made of one repeated symbol (a steady carrier, as
   in a PI4 beacon's minute) is a Reed-Solomon codeword and is refused. WSJT-X's acceptance test
@@ -252,6 +255,16 @@ RX 17:50:00 JT4G  no decode  [12.4 s]
 Test (15 Dec 2026, the GB3MHZ signal into GPIO28 as before): its JT4G minute decoded (above). With
 nothing to decode, a minute took 12 to 28 s (JT4G), 14 to 31 s (JT65B) and 9 s (PI4), well inside
 the minute; no audio gaps, no missed decodes, stack peak 38 KB.
+
+JT65 speed-up (18 Dec 2026): each candidate's band (sync tone to top data tone) now goes through a
+complex band-pass filter (60 dB Kaiser) sampled at 1/16, 1/8 or 1/4 of 8 kHz for A, B, C, and the
+fine search and the 64 data tones work on those samples instead of every audio sample; a
+candidate whose sync contrast is below the acceptance test's 3 skips the data tones and the Chase
+search. On the PC the 40 Q65/noise captures take 25 s for JT65A–C instead of 74 s, and the
+`jt65sweep` (210 synthetic decodes) gives 168 right and 0 wrong (164 before), the same frequency, DT
+and S/N. On the Pico at 250 MHz, a JT65B minute of noise (strong band noise, or none) takes 3.0 s
+instead of 14 to 31 s; the minute in which the noise was switched on took 23 s (the level step lets
+false sync candidates through, each running the full Chase search).
 
 `hostcheck modes` runs the PC checks (synthetic signals in each mode decoded, noise and the other
 modes giving nothing, the heap each takes); `hostcheck jt --mode JT4G files.wav|.pcm` decodes
@@ -378,12 +391,25 @@ as most do: one that sends it before would put the clock, and DT, out by exactly
 Tested without a GPS so far (13 Dec 2026): the baud search cycles, no false PPS edges, PC sync
 unaffected.
 
+### Clock
+
+The receiver runs the RP2350 at 250 MHz (PLL_SYS 1500 MHz / 6; the HAL's default is 150 MHz), with
+the core voltage raised from 1.10 to 1.15 V for margin; 250 MHz is beyond the 200 MHz Raspberry Pi
+supports, so it rests on the part. At boot, before the clock goes up, the flash interface's clock
+divider and read delay are raised by 250/150 (from RAM), so the flash sees no faster a clock than
+before (50 MHz on the test board). USB and the ADC stay on PLL_USB's 48 MHz and the timer on the
+12 MHz crystal, so capture and timekeeping do not change; the SD card and GPS UART dividers are
+worked out from the clock (the card now runs at 25 MHz exactly), the LCD runs at 31.25 MHz (250 / 8;
+250 / 6 = 41.7 MHz would be faster than it was tested at) and the touch chip at 2.5 MHz. The first
+line of `i` shows the CPU clock, core voltage and flash clock. Tested 18 Dec 2026: 11 minutes of
+JT65B with no errors.
+
 ### Display
 
 The board's ILI9488 320 x 480 LCD (as its LovyanGFX setup: SPI1 shared with the SD card, CS
 GPIO9, DC GPIO8, RST GPIO15, backlight GPIO18; touch controller CS GPIO16, held high) runs in
 landscape, 48 x 16 characters of 10 x 20 (`firmware/src/lcd.rs`, drawn with `embedded-graphics`,
-18-bit colour at 37.5 MHz). Each display transfer saves SPI1's clock and format, sets its own, and
+18-bit colour at 31.25 MHz; 37.5 MHz before the 250 MHz clock). Each display transfer saves SPI1's clock and format, sets its own, and
 puts the card's back afterwards, as the board's C++ `Bus_SPI_Shared` does. The screen runs on the
 RP2350's second core (core 1): touch, the clock rows, the animation and every redraw, so taps get
 an answer at once even in the middle of a decode, which runs on core 0. The two cores share SPI1

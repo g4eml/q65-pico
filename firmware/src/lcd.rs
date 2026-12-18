@@ -27,10 +27,11 @@ pub const PIN_RST: u32 = 15;
 pub const PIN_TOUCH_CS: u32 = 16;
 pub const PIN_BL: u32 = 18;
 
-/// SPI clock = clk_peri / (CPSR * (1 + SCR)): 150 MHz / 4 = 37.5 MHz for the LCD, / 60 = 2.5 MHz
-/// for the touch controller.
-const LCD_CPSR: u32 = 4;
-const TOUCH_CPSR: u32 = 60;
+/// SPI clock = clk_peri / (CPSR * (1 + SCR)), CPSR even: 250 MHz / 8 = 31.25 MHz for the LCD
+/// (/ 6 would be 41.7 MHz, more than the 37.5 MHz it was tested at), / 100 = 2.5 MHz for the touch
+/// controller.
+const LCD_CPSR: u32 = 8;
+const TOUCH_CPSR: u32 = 100;
 
 // SSPSR bits
 const TNF: u32 = 1 << 1;
