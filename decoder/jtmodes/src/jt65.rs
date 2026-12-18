@@ -14,9 +14,11 @@
 //!     window, 4096-point FFT) streamed from the audio, the sync CCF against nprc accumulated on
 //!     the fly for every (sync bin, lag) pair as the JT4 decoder does (frequency blocks that do not
 //!     fit the work area take extra passes); local maxima above a z-score -> candidates;
-//!  2. per candidate: the sync tone's power per symbol (Goertzel over each symbol window) on a
-//!     7 (dt) x 7 (df) grid, the best sync correlation wins; then the 64 data tones' powers of the
-//!     63 data symbols there;
+//!  2. per candidate: its band (sync tone to top data tone) through a complex band-pass filter
+//!     sampled at 1/16, 1/8, 1/4 of the rate for A, B, C (a 60 dB Kaiser design, streamed in a
+//!     sliding buffer); on those samples the sync tone's power per symbol (complex Goertzel) on a
+//!     7 (dt) x 7 (df) grid, the best sync correlation wins; if its sync contrast can pass the
+//!     acceptance test (4.), the 64 data tones' powers of the 63 data symbols there;
 //!  3. hard decisions + Reed-Solomon, then, if that fails, WSJT-X's stochastic Chase search
 //!     (`ftrsdap`: random erasures weighted by symbol reliability, the candidate codeword whose tones
 //!     hold the most power, the `nhard + nsoft` / runner-up gate), as ported in mfsk-core's
@@ -298,38 +300,162 @@ fn sync_search<S: SampleSource + ?Sized>(
     Ok(())
 }
 
-/// Power of x at the frequency whose Goertzel coefficient is `coef` (= 2 cos w).
-#[inline]
-fn goertzel(x: &[f32], coef: f32) -> f32 {
-    let (mut s1, mut s2) = (0.0f32, 0.0f32);
-    for &v in x {
-        let s0 = v + coef * s1 - s2;
-        s2 = s1;
-        s1 = s0;
+/// Band-pass decimator for one candidate: z[n] = sum_k g[k] x[m0 + n d - k], k = -h..=h, with
+/// g[k] = w[k] e^(i wc k) a Kaiser-windowed low-pass of cutoff fs/2d shifted up to the candidate's
+/// band (centre fc, half-width `hw`).  Sampling the complex band-pass signal at fs/d moves a tone
+/// at f Hz to f / (fs/d) cycles per sample (no mixing needed: the band is narrower than fs/d, so
+/// nothing in it folds onto anything else in it).  The outputs are kept in a sliding buffer, as
+/// the [`Reader`] keeps the audio.
+struct Dec {
+    d: usize,
+    h: usize,
+    /// coefficients in input order: z[n] = sum_j (gr[j] + i gi[j]) x[m0 + n d - h + j]
+    gr: Vec<f32>,
+    gi: Vec<f32>,
+    m0: i32,
+    zr: Vec<f32>,
+    zi: Vec<f32>,
+    start: i32,
+    n: usize,
+}
+
+/// Modified Bessel function I0 (Kaiser window)
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term, q) = (1.0f64, 1.0f64, 0.25 * x * x);
+    let mut m = 1.0f64;
+    while term > 1e-12 * sum {
+        term *= q / (m * m);
+        sum += term;
+        m += 1.0;
     }
-    s1 * s1 + s2 * s2 - coef * s1 * s2
+    sum
 }
 
-fn coef(f: f32, fs: f32) -> f32 {
-    2.0 * sincos(core::f64::consts::TAU * f as f64 / fs as f64).1 as f32
+impl Dec {
+    /// Kaiser design: 60 dB stop band from fs/d - hw, so whatever folds into +-hw is 60 dB down.
+    fn new(fs: f32, d: usize, fc: f32, hw: f32, m0: i32, cap: usize) -> Self {
+        const BETA: f64 = 5.65; // 60 dB
+        let fs = fs as f64;
+        let tw = fs / d as f64 - 2.0 * hw as f64;
+        let n = (52.0 / (2.285 * core::f64::consts::TAU * tw / fs)) as usize + 1;
+        let h = n.div_ceil(2);
+        let wc = core::f64::consts::TAU * fc as f64 / fs;
+        let i0b = bessel_i0(BETA);
+        let (mut gr, mut gi) = (vec![0.0f32; 2 * h + 1], vec![0.0f32; 2 * h + 1]);
+        for j in 0..=2 * h {
+            let k = h as f64 - j as f64; // x[m - k] is input j
+            let r = k / h as f64;
+            let w = bessel_i0(BETA * libm::sqrt((1.0 - r * r).max(0.0))) / i0b;
+            let a = core::f64::consts::PI * k / d as f64;
+            let lp = if k == 0.0 { 1.0 } else { sincos(a).0 / a } / d as f64;
+            let (sn, cs) = sincos(wc * k);
+            gr[j] = (lp * w * cs) as f32;
+            gi[j] = (lp * w * sn) as f32;
+        }
+        Dec { d, h, gr, gi, m0, zr: vec![0.0; cap], zi: vec![0.0; cap], start: 0, n: 0 }
+    }
+
+    /// Outputs [a, a + len) into zr/zi[at..].
+    fn fill<S: SampleSource + ?Sized>(&mut self, rd: &mut Reader<S>, a: i32, at: usize, len: usize) {
+        let (d, taps) = (self.d, 2 * self.h + 1);
+        let per = (RDCAP - taps) / d + 1; // outputs per reader span
+        let mut q = 0;
+        while q < len {
+            let cnt = per.min(len - q);
+            let x0 = self.m0 + (a + q as i32) * d as i32 - self.h as i32;
+            let x = rd.span(x0, (cnt - 1) * d + taps);
+            for o in 0..cnt {
+                let xs = &x[o * d..o * d + taps];
+                let (mut r0, mut r1, mut i0, mut i1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let mut j = 0;
+                while j + 1 < taps {
+                    r0 += self.gr[j] * xs[j];
+                    i0 += self.gi[j] * xs[j];
+                    r1 += self.gr[j + 1] * xs[j + 1];
+                    i1 += self.gi[j + 1] * xs[j + 1];
+                    j += 2;
+                }
+                r0 += self.gr[j] * xs[j];
+                i0 += self.gi[j] * xs[j];
+                self.zr[at + q + o] = r0 + r1;
+                self.zi[at + q + o] = i0 + i1;
+            }
+            q += cnt;
+        }
+    }
+
+    /// Outputs [a, a + m), m at most the capacity.
+    fn span<S: SampleSource + ?Sized>(&mut self, rd: &mut Reader<S>, a: i32, m: usize) -> (&[f32], &[f32]) {
+        let cap = self.zr.len();
+        debug_assert!(m <= cap);
+        let end = self.start + self.n as i32;
+        if !(self.n > 0 && a >= self.start && a + m as i32 <= end) {
+            if self.n > 0 && a >= self.start && a < end {
+                let (o, keep) = ((a - self.start) as usize, (end - a) as usize);
+                self.zr.copy_within(o..o + keep, 0);
+                self.zi.copy_within(o..o + keep, 0);
+                self.fill(rd, end, keep, cap - keep);
+            } else {
+                self.fill(rd, a, 0, cap);
+            }
+            self.start = a;
+            self.n = cap;
+        }
+        let o = (a - self.start) as usize;
+        (&self.zr[o..o + m], &self.zi[o..o + m])
+    }
 }
 
-/// Window [a, e) of symbol i for the start t (samples).
+/// Goertzel coefficients (2 cos w, cos w, sin w) of a tone at f Hz in samples at rate r.
+fn ccoef(f: f32, r: f32) -> [f32; 3] {
+    let (sn, cs) = sincos(core::f64::consts::TAU * f as f64 / r as f64);
+    [2.0 * cs as f32, cs as f32, sn as f32]
+}
+
+/// Power of the complex samples z at the frequency of `k` (from [`ccoef`]).
 #[inline]
-fn window(t: f32, nsps: f32, i: usize) -> (i32, i32) {
-    (iround(t + i as f32 * nsps), iround(t + (i + 1) as f32 * nsps))
+fn cgoertzel(zr: &[f32], zi: &[f32], k: &[f32; 3]) -> f32 {
+    let (c2, c, s) = (k[0], k[1], k[2]);
+    let (mut r1, mut r2, mut i1, mut i2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (&a, &b) in zr.iter().zip(zi) {
+        let r0 = a + c2 * r1 - r2;
+        r2 = r1;
+        r1 = r0;
+        let i0 = b + c2 * i1 - i2;
+        i2 = i1;
+        i1 = i0;
+    }
+    // y = s1 - e^(-iw) s2
+    let yr = r1 - c * r2 - s * i2;
+    let yi = i1 - c * i2 + s * r2;
+    yr * yr + yi * yi
 }
 
-/// Stage 2 for one candidate: the best (start, frequency) and the data symbols' tone powers
-/// s3[k][g] (k = the k-th data symbol in time, g = the tone above the sync tone, less 2).
-/// Returns the start (samples), the sync tone frequency and the sync contrast: the sync tone's
-/// mean power in the 63 sync symbols over its mean power in the 63 data symbols.
-fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand, spacing: f32, s3: &mut [[f32; 64]; 63]) -> Result<(f32, f32, f32), Abort> {
+/// The decimator for a candidate whose sync tone is near f: its band runs from the sync tone to
+/// the top data tone, plus the refinement's frequency range and a tone's main lobe; the rate is
+/// about 5 x that band's half-width (JT65A/B/C at 8 kHz: 1/16, 1/8, 1/4).
+fn decimator(c: &Ctx, f: f32, spacing: f32, t_lo: f32, cap_extra: f32) -> Dec {
+    let hw = 32.5 * spacing + SYMBOL_RATE + (NDF / 2) as f32 * DFSTEP + 3.0;
+    let mut d = ((c.fs / (5.3 * hw) + 0.5) as usize).max(1);
+    while d > 1 && c.fs / d as f32 - 2.0 * hw < 0.5 * hw {
+        d -= 1;
+    }
+    let cap = ((c.nsps + cap_extra) / d as f32) as usize + 4;
+    Dec::new(c.fs, d, f + 32.5 * spacing, hw, iround(t_lo), cap)
+}
+
+/// Stage 2a for one candidate: the best (start, frequency) on the NDT x NDF grid, from the
+/// decimated band.  Returns the start (samples), the sync tone frequency and the sync contrast:
+/// the sync tone's mean power in the 63 sync symbols over its mean power in the 63 data symbols.
+fn refine<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, dec: &mut Dec, cd: &Cand) -> Result<(f32, f32, f32), Abort> {
     let dstep = DTSTEP * c.fs;
     let t_lo = cd.t - (NDT / 2) as f32 * dstep;
-    let mut cf = [0.0f32; NDF];
+    let (dd, r) = (dec.d as f32, c.fs / dec.d as f32);
+    let nd = iround(c.nsps / dd) as usize;
+    let m0 = dec.m0 as f32;
+    let mut cf = [[0.0f32; 3]; NDF];
     for (m, x) in cf.iter_mut().enumerate() {
-        *x = coef(cd.f + (m as f32 - (NDF / 2) as f32) * DFSTEP, c.fs);
+        *x = ccoef(cd.f + (m as f32 - (NDF / 2) as f32) * DFSTEP, r);
     }
     let mut acc = [[0.0f32; NDF]; NDT];
     let mut tot = [[0.0f32; NDF]; NDT];
@@ -337,15 +463,16 @@ fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand,
         if (c.poll)() {
             return Err(Abort);
         }
-        let a0 = window(t_lo, c.nsps, i).0;
-        let span_end = window(t_lo + (NDT - 1) as f32 * dstep, c.nsps, i).1;
-        let x = rd.span(a0, (span_end - a0) as usize);
+        let na = |k: usize| iround((t_lo + k as f32 * dstep + i as f32 * c.nsps - m0) / dd);
+        let a0 = na(0);
+        let len = (na(NDT - 1) - a0) as usize + nd;
+        let (zr, zi) = dec.span(rd, a0, len);
         let sg = if NPRC[i] == 1 { 1.0 } else { -1.0 };
         for (k, (row, trow)) in acc.iter_mut().zip(tot.iter_mut()).enumerate() {
-            let (a, e) = window(t_lo + k as f32 * dstep, c.nsps, i);
-            let w = &x[(a - a0) as usize..(e - a0) as usize];
+            let o = (na(k) - a0) as usize;
+            let (wr, wi) = (&zr[o..o + nd], &zi[o..o + nd]);
             for (m, (v, tv)) in row.iter_mut().zip(trow.iter_mut()).enumerate() {
-                let p = goertzel(w, cf[m]);
+                let p = cgoertzel(wr, wi, &cf[m]);
                 *v += sg * p;
                 *tv += p;
             }
@@ -365,9 +492,17 @@ fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand,
     let contrast = if tb > best { (tb + best) / (tb - best) } else { f32::MAX };
     let t = t_lo + bk as f32 * dstep;
     let f = cd.f + (bm as f32 - (NDF / 2) as f32) * DFSTEP;
-    let mut cg = [0.0f32; 64];
+    Ok((t, f, contrast))
+}
+
+/// Stage 2b: the data symbols' tone powers s3[k][g] at start t (samples) and sync tone f (k = the
+/// k-th data symbol in time, g = the tone above the sync tone, less 2), from the decimated band.
+fn tones<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, dec: &mut Dec, t: f32, f: f32, spacing: f32, s3: &mut [[f32; 64]; 63]) -> Result<(), Abort> {
+    let (dd, r) = (dec.d as f32, c.fs / dec.d as f32);
+    let nd = iround(c.nsps / dd) as usize;
+    let mut cg = [[0.0f32; 3]; 64];
     for (g, x) in cg.iter_mut().enumerate() {
-        *x = coef(f + (g + 2) as f32 * spacing, c.fs);
+        *x = ccoef(f + (g + 2) as f32 * spacing, r);
     }
     let mut k = 0;
     for i in 0..NSYM {
@@ -377,14 +512,14 @@ fn extract<S: SampleSource + ?Sized>(c: &mut Ctx, rd: &mut Reader<S>, cd: &Cand,
         if (c.poll)() {
             return Err(Abort);
         }
-        let (a, e) = window(t, c.nsps, i);
-        let x = rd.span(a, (e - a) as usize);
+        let a = iround((t + i as f32 * c.nsps - dec.m0 as f32) / dd);
+        let (zr, zi) = dec.span(rd, a, nd);
         for g in 0..64 {
-            s3[k][g] = goertzel(&x[..(e - a) as usize], cg[g]);
+            s3[k][g] = cgoertzel(zr, zi, &cg[g]);
         }
         k += 1;
     }
-    Ok((t, f, contrast))
+    Ok(())
 }
 
 /// WSJT-X ftrsdap.c's erasure-probability table (percent, before the x1.3), as in mfsk-core.
@@ -630,7 +765,16 @@ pub fn decode<S: SampleSource + ?Sized>(
         if decoded.iter().any(|&(f, t)| (cd.f - f).abs() <= 2.0 * spacing + 3.0 * c.df && (cd.t - t).abs() < c.nsps) {
             continue;
         }
-        let Ok((t, f, contrast)) = extract(&mut c, &mut rd, cd, spacing, s3) else { return out };
+        let dstep = DTSTEP * c.fs;
+        let mut dec = decimator(&c, cd.f, spacing, cd.t - (NDT / 2) as f32 * dstep, (NDT - 1) as f32 * dstep);
+        let Ok((t, f, contrast)) = refine(&mut c, &mut rd, &mut dec, cd) else { return out };
+        // the acceptance test refuses any codeword below this contrast: skip the tones and RS
+        if contrast < CONTRAST_MIN {
+            continue;
+        }
+        if tones(&mut c, &mut rd, &mut dec, t, f, spacing, s3).is_err() {
+            return out;
+        }
         let info = match rs_decode(&rs, s3, &mut *c.poll) {
             Err(_) => return out,
             Ok(None) => continue,
