@@ -23,7 +23,8 @@ mode ([Identify](#identify)).
    - an SD card on SPI1 ([Receiver](#receiver-q65rxuf2));
    - optionally: the ILI9488 LCD with XPT2046 touch on the same SPI1 ([Display](#display)), and a GPS
      with PPS on UART1 ([GPS](#gps)).
-2. **Build** (prerequisites under [Build](#build): rustup, a C linker for the PC, Python 3):
+2. **Download** `q65rx.uf2` from the [latest release](https://github.com/g4eml/q65-pico/releases/latest),
+   or **build** it (prerequisites under [Build](#build): rustup, a C linker for the PC, Python 3):
 
    ```sh
    cd firmware && cargo build --release && cd ..
