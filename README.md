@@ -1,11 +1,19 @@
-# q65-pico: Q65 receiver on the Raspberry Pi Pico 2
+# q65-pico: A Beacon Decoder on the Raspberry Pi Pico 2
+
+## A comment from a human... 
+This project was created using Claude.ai with a little help from Colin G4EML (currently actually writing these line of text.)  
+The code, documentation, test files etc. were all AI generated, so they may not be up to my usual standards!
+I would suggest if you want to build this yourself you use the Claude Extension to VS Code to do it. I used this on a Ubuntu virtual machine running under WSL.  
+Alternatively you can just load the .UF2 file from the releases section directly into the Pico 2.
+The hardware interface is the same as for my RP2040_OOK48 project except it needs a RP2350 instead of a RP2040. 
+
+## Overview
 
 The Q65 decoder from the IC-705/IC-9700 app (icap-sdk `apps/q65`) on an RP2350 (Cortex-M33,
 single-precision FPU; the receiver runs it at 250 MHz, see [Clock](#clock)), as one firmware, `q65rx.uf2`: a receiver that captures every period
 to an SD card and decodes it on the board ([Receiver](#receiver-q65rxuf2)). Besides Q65 it decodes
 JT4, JT65 and PI4 ([JT4, JT65 and PI4](#jt4-jt65-and-pi4)), and can identify an unknown beacon's
-mode ([Identify](#identify)). (A benchmark and an audio capture firmware were removed on 16 Dec 2026;
-they are in the git history.)
+mode ([Identify](#identify)). 
 
 ## Quick start (the receiver)
 
