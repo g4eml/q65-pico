@@ -111,6 +111,16 @@ const M: usize = 64; // GF(64) alphabet size
 /// Number of b90 steps swept for every submode (`ibwb - ibwa + 1`, see [`ibwa_for_submode`]).
 const N_B90: i32 = 7;
 
+/// Ceiling on a symbol's tone metric, above its noise level (the sum of the fast-fading weights):
+/// no single symbol can be more certain than this.  The Lorentzian metric assumes the spread is a
+/// smooth hump centred on the tone; aircraft multipath instead puts sharp lines one to three tone
+/// spacings away, and on a strong signal those make the metric near-certain of the wrong tone on
+/// many symbols, which belief propagation cannot outvote (two real GB3MHZ Q65-30B minutes at
+/// +2 dB decoded only by the AP match).  Weak signals never reach the ceiling: synthetic sweeps of
+/// 15A..60E at -24..-18 dB decode exactly as without it (16 is mid-range: 2..40 fixed the
+/// multipath minutes, 8 and less began to lose weak decodes).
+const METRIC_CAP: f32 = 16.0;
+
 /// Samples per symbol at 12 kHz for a T/R period (WSJT-X `nsps`), `None` for a period this decoder
 /// does not support.  120 s / 300 s are left out: their symbol is not a whole number of samples at
 /// 8 kHz and their windows would not fit the radio's arena.
@@ -644,6 +654,8 @@ struct Fade {
     b90: f32,
     es_no_metric: f32,
     w: Vec<f32>,
+    /// The metric's noise level plus [`METRIC_CAP`]: its ceiling.
+    cap: f32,
 }
 
 /// `fast_fading_row`'s weighted window sums for one wide row, without the `1/noise_var` factor.
@@ -664,12 +676,12 @@ fn metric_row(w: &[f32], row: &[f32], bpt: usize, out: &mut [f32]) {
     }
 }
 
-/// The second half of `fast_fading_row`: metric (divided by the noise variance here) -> normalised
-/// symbol probabilities, in place.
-fn metric_to_prob(r: &mut [f32], noise_var: f32) {
+/// The second half of `fast_fading_row`: metric (divided by the noise variance here, then held
+/// to `cap`, see [`METRIC_CAP`]) -> normalised symbol probabilities, in place.
+fn metric_to_prob(r: &mut [f32], noise_var: f32, cap: f32) {
     let mut max_logp = 0.0f32;
     for v in r.iter_mut() {
-        *v /= noise_var;
+        *v = (*v / noise_var).min(cap);
         if *v > max_logp {
             max_logp = *v;
         }
@@ -920,7 +932,7 @@ pub fn decode<S: SampleSource, T: SpectraStore, L: DebugLog>(
         .map(|ibw| {
             let b90 = 1.72f32.powi(ibw);
             let lt = lorentz_taps(b90 / baud, esno);
-            let w = lt
+            let w: Vec<f32> = lt
                 .taps
                 .iter()
                 .map(|&t| {
@@ -928,7 +940,9 @@ pub fn decode<S: SampleSource, T: SpectraStore, L: DebugLog>(
                     t / (1.0 + t)
                 })
                 .collect();
-            Fade { ibw, b90, es_no_metric: lt.es_no_metric, w }
+            let n = w.len();
+            let cap = 2.0 * w[..n - 1].iter().sum::<f32>() + w[n - 1] + METRIC_CAP;
+            Fade { ibw, b90, es_no_metric: lt.es_no_metric, w, cap }
         })
         .collect();
     let nb = fades.len();
@@ -1017,7 +1031,7 @@ pub fn decode<S: SampleSource, T: SpectraStore, L: DebugLog>(
                     let intr = &mut blocks[bi * BLOCK..(bi + 1) * BLOCK];
                     for s in 0..N_DATA {
                         let r = bp::intr_row(s) * M;
-                        metric_to_prob(&mut intr[r..r + M], noise_var);
+                        metric_to_prob(&mut intr[r..r + M], noise_var, f.cap);
                     }
                     let res: Option<([i32; 13], u32, f32, [i32; 63])> = match &mode {
                         Mode::Blind | Mode::BlindThenRank(_) => match bpd.decode(intr, 50) {

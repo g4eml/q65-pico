@@ -71,7 +71,7 @@ pub static CASES: &[Case] = &[
     },
     Case {
         name: "gb3mhz_30b_t1",
-        what: "real GB3MHZ off-air (Pico receiver, 19 Dec 2026), decodes only by the AP match",
+        what: "real GB3MHZ off-air (Pico receiver, 19 Dec 2026), aircraft multipath, decodes blind",
         pcm: include_bytes!("../../data/gb3mhz_30b_t1.pcm"),
         period_s: 30,
         submode: 1,
@@ -82,7 +82,7 @@ pub static CASES: &[Case] = &[
     },
     Case {
         name: "gb3mhz_30b_t2",
-        what: "real GB3MHZ off-air (Pico receiver, 19 Dec 2026), decodes only by the AP match",
+        what: "real GB3MHZ off-air (Pico receiver, 19 Dec 2026), aircraft multipath, decodes blind",
         pcm: include_bytes!("../../data/gb3mhz_30b_t2.pcm"),
         period_s: 30,
         submode: 1,

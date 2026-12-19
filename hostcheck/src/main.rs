@@ -50,6 +50,7 @@ fn main() {
         Some("jt") => jt_files(&args[2..]),
         Some("modes") => modes_test(),
         Some("jt65sweep") => jt65_sweep(&args[2..]),
+        Some("q65sweep") => q65_sweep(&args[2..]),
         Some("q15cap") => q15_cap(),
         _ => bench(args.iter().any(|a| a == "-v")),
     }
@@ -888,6 +889,52 @@ fn jt65_sweep(args: &[String]) {
                 }
             }
             println!("{} {snr:>4} dB: {good} of {reps} decoded, {bad} wrong", modes::mode_name(modes::Family::Jt65, 60, sub));
+            (tgood, tbad) = (tgood + good, tbad + bad);
+        }
+    }
+    println!("== {tgood} right, {tbad} wrong");
+}
+
+/// Q65 blind decodes of synthetic signals in Gaussian noise near the threshold:
+/// `hostcheck q65sweep [reps] [modes, e.g. 30B,60D] [S/N list, e.g. -26,-24]`; counts right and wrong.
+fn q65_sweep(args: &[String]) {
+    use q65bench::modes;
+    let reps: usize = args.first().map_or(10, |a| a.parse().unwrap());
+    let mode_list = args.get(1).map_or("30B", |s| s.as_str());
+    let snrs: Vec<f64> = args.get(2).map_or(vec![-28.0, -27.0, -26.0, -25.0, -24.0], |s| s.split(',').map(|x| x.parse().unwrap()).collect());
+    let msgs = ["CQ G4EML IO91", "CQ GB3MHZ JO02", "PA0JEM G4EML R-19", "G4EML OZ7IGY -21"];
+    let mut seed = 0x0123_4567_89ab_cdefu64;
+    let (mut tgood, mut tbad) = (0, 0);
+    for m in mode_list.split(',') {
+        let (fam, period, sub) = modes::parse_mode(m).expect("mode");
+        assert!(fam == modes::Family::Q65);
+        let cap_s = match period { 15 => 14.9, 30 => 28.0, _ => 58.0 };
+        for &snr in &snrs {
+            let (mut good, mut bad) = (0, 0);
+            for r in 0..reps {
+                let msg = msgs[r % msgs.len()];
+                let n = (cap_s * 8000.0) as usize;
+                let mut sig = vec![0f32; n];
+                let f0 = 900.0 + 23.0 * r as f64;
+                let dt = 0.1 * (r % 5) as f64;
+                assert!(modes::synth_into(&mut sig, fam, period, sub, msg, f0, 0.5 + dt + if period == 60 { 0.5 } else { 0.0 }, 0.3));
+                let sd = (0.3f64 * 0.3 / 2.0 / 10f64.powf(snr / 10.0) * 4000.0 / 2500.0).sqrt();
+                let mut b = Vec::with_capacity(2 * n);
+                for k in 0..n {
+                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                    let u1 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                    let u2 = ((seed >> 11) as f64 + 0.5) / 9007199254740992.0;
+                    let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+                    b.extend_from_slice(&(((sig[k] as f64 + sd * g) * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes());
+                }
+                match decode_pcm(format!("{m} {snr} {r}"), b, period, sub, "", false) {
+                    Some(t) if t.starts_with(msg) => good += 1,
+                    Some(t) => { bad += 1; println!("   wrong: {m} {snr} dB: {t} (sent {msg})"); }
+                    None => {}
+                }
+            }
+            println!("Q65-{m:<4} {snr:>5} dB: {good:>3} of {reps} decoded, {bad} wrong");
             (tgood, tbad) = (tgood + good, tbad + bad);
         }
     }

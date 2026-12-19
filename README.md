@@ -53,14 +53,23 @@ fails.
 | Case | Capture | IC-9700 time |
 |---|---|---|
 | `gb3mhz_30b` | real GB3MHZ Q65-30B capture (`Q65CAPA.PCM`, IC-9700, 23 Nov 2026), decodes blind | 3504 ms |
-| `gb3mhz_30b_t1`, `_t2` | real GB3MHZ off-air (the Pico receiver's Save audio, 19 Dec 2026): decode only by the AP match (`T`, S/N +2.8 / +1.6 dB), not blind | |
+| `gb3mhz_30b_t1`, `_t2` | real GB3MHZ off-air (the Pico receiver's Save audio, 19 Dec 2026), S/N +2.8 / +1.6 dB with strong aircraft multipath (several lines per tone): blind since the metric ceiling below (before it, only by the AP match) | |
 | `gb3mhz_30b_weak` | real GB3MHZ off-air, the same day: decodes blind at −9.9 dB | |
 | `noise_30b` | noise only, Q65-30B: every sync candidate fails, then the template stage runs | ~16 s for a failed decode |
 | `noise_15b` | noise only, Q65-15B: the shortest period | |
 | `sim_60d` | synthetic Q65-60D, −18 dB, 1000 Hz | |
 | `noise_60d` | noise only, Q65-60D | |
 
-The synthetic captures were made with icap-sdk's `apps/q65/host/q65gen`. `data/gb3uhf_jt65b.pcm`
+The synthetic captures were made with icap-sdk's `apps/q65/host/q65gen`.
+
+Aircraft multipath (19 Dec 2026, icap-sdk decoder change): the decoder's fast-fading metric
+assumes a tone's spread is a smooth hump centred on it; aircraft paths put sharp lines one to
+three tone spacings away, and on a strong signal that made the metric near-certain of the wrong
+tone on many symbols, so the two `_t1`/`_t2` minutes decoded only by the AP match. Each symbol's
+metric is now held to its noise level + 16 (`METRIC_CAP` in `q65beacon`), which weak signals
+never reach: both minutes decode blind, and `hostcheck q65sweep 12 15A,15C,30A,30B,30D,60A,60C,60D,60E
+-24,-22,-20,-18` (synthetic signals in noise, blind decodes) gives exactly the decodes it gave
+before, none wrong; 120 noise-only decodes give nothing. `data/gb3uhf_jt65b.pcm`
 (GB3UHF JO01EH in JT65B off-air, 1020 Hz, −2.9 dB, a 51 s capture from the same day) is decoded by
 `hostcheck modes`.
 
