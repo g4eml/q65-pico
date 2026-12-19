@@ -417,6 +417,14 @@ fn modes_test() {
         check(format!("{m:<6} {snr:>4} dB  {msg:<20} -> {}  [{ms} ms, heap {:.1} KB]",
             got.map_or(String::from("no decode"), |g| format!("{}  {:.1} Hz  dt {:+.2}  snr {:.1}", g.text, g.freq_hz, g.dt_s, g.snr_db)), heap as f32 / 1000.0), good);
     }
+    // a real off-air recording: GB3UHF in JT65B (Pico receiver, 19 Dec 2026, a 51 s capture)
+    {
+        let (d, ms, heap) = run(Family::Jt65, 1, include_bytes!("../../data/gb3uhf_jt65b.pcm"));
+        let got = d.first();
+        let good = d.len() == 1 && got.is_some_and(|g| g.text == "GB3UHF JO01EH" && (g.freq_hz - 1020.0).abs() < 3.0);
+        check(format!("JT65B  real   GB3UHF JO01EH        -> {}  [{ms} ms, heap {:.1} KB]",
+            got.map_or(String::from("no decode"), |g| format!("{}  {:.1} Hz  dt {:+.2}  snr {:.1}", g.text, g.freq_hz, g.dt_s, g.snr_db)), heap as f32 / 1000.0), good);
+    }
     // nothing from noise, or from other modes' signals
     let others: &[(&str, Option<(&str, &str, f64)>)] = &[
         ("JT4A", None), ("JT4G", None), ("JT65A", None), ("JT65C", None), ("PI4", None),

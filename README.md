@@ -53,12 +53,16 @@ fails.
 | Case | Capture | IC-9700 time |
 |---|---|---|
 | `gb3mhz_30b` | real GB3MHZ Q65-30B capture (`Q65CAPA.PCM`, IC-9700, 23 Nov 2026), decodes blind | 3504 ms |
+| `gb3mhz_30b_t1`, `_t2` | real GB3MHZ off-air (the Pico receiver's Save audio, 19 Dec 2026): decode only by the AP match (`T`, S/N +2.8 / +1.6 dB), not blind | |
+| `gb3mhz_30b_weak` | real GB3MHZ off-air, the same day: decodes blind at −9.9 dB | |
 | `noise_30b` | noise only, Q65-30B: every sync candidate fails, then the template stage runs | ~16 s for a failed decode |
 | `noise_15b` | noise only, Q65-15B: the shortest period | |
 | `sim_60d` | synthetic Q65-60D, −18 dB, 1000 Hz | |
 | `noise_60d` | noise only, Q65-60D | |
 
-The synthetic captures were made with icap-sdk's `apps/q65/host/q65gen`.
+The synthetic captures were made with icap-sdk's `apps/q65/host/q65gen`. `data/gb3uhf_jt65b.pcm`
+(GB3UHF JO01EH in JT65B off-air, 1020 Hz, −2.9 dB, a 51 s capture from the same day) is decoded by
+`hostcheck modes`.
 
 ## Results
 
