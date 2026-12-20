@@ -51,7 +51,7 @@
 //!                 again, or the Settings page's Identify button, stops it)
 //!   cal R S X0 X1 Y0 Y1   touch calibration (sent by the screen's calibration page)
 //!   (s, t, i, d and the settings commands work while running; l stops with the next line)
-//!   Enter         the menu
+//!   Enter         the menu: current settings, clock, SD card and GPS, then the commands
 //! Each period gives one line: `RX hh:mm:ss <mode> <message> <freq> <dt> <snr> <decode time>`, or
 //! `no decode`.  A fault or panic is saved in the watchdog scratch registers and the board restarts;
 //! the menu then reports it.
@@ -2681,39 +2681,78 @@ impl<S: SampleSource> SampleSource for Skip<'_, S> {
     }
 }
 
+/// Width of the label / command column in the menu (the longest label is 12).
+const COL: usize = 14;
+
+/// One menu row: `  label         text`, the text lined up after the label column (a longer
+/// label still gets one space).
+fn row(b: &mut Board, label: &str, text: &str) {
+    b.print(&format!("  {:<w$} {}", label, text, w = COL - 1));
+}
+
 fn menu(b: &mut Board, st: &Settings, sd_msg: &str) {
+    let now = timer_us();
     b.print("");
-    b.print(&format!(
-        "Q65 receiver: {}  {:.0}-{:.0} Hz  ADC{} ({})  auto start {}  AP: {}",
-        st.mode(),
-        st.fmin,
-        st.fmax,
-        st.adc,
-        PIN_NAME[st.adc as usize],
-        if st.auto { "on" } else { "off" },
-        if st.expect.is_empty() { String::from("-") } else { st.expect.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(" / ") }
-    ));
-    b.print(&format!("  CW ID: {}", if st.cw { "on" } else { "off (no CW read)" }));
-    b.print(&format!(
-        "  clock rate kept in flash: {}",
-        st.ppm.map_or(String::from("none yet (measured from two syncs a minute or more apart)"), |p| format!("{:+.2} ppm", p))
-    ));
-    b.print(&format!("  SD card: {}", sd_msg));
-    b.print(&gps_status(timer_us()));
-    b.print("  m30B  Q65 mode (period 15/30/60, submode A-E); mJT4A..mJT4G, mJT65A..mJT65C, mPI4 (one-minute modes)");
-    b.print("  f600 1800  search range, Hz (lowest tone; JT65: the sync tone)    AP messages are for Q65 only");
-    b.print("  xCQ GB3MHZ JO02  use an AP (a priori) message, up to 3 (x alone stops using them)");
-    b.print("  e  list the AP messages in EXPECT.TXT    e+MSG add one    eN use / stop using N    e-N delete N");
-    b.print("  g     go: decode every period, now and from every power-up once the clock is set");
-    b.print("  h     halt (and no auto start)    settings changes are kept in flash and apply from the next period");
-    b.print("  s / t<utc_us> <timer_us> / t   clock (the GPS sets it; else q65time.ps1 -Sync)");
-    b.print("  i  status    d  send the last capture (di: identify's; ds: save it on the card)    l  level meter    a0/a1/a2  input GPIO26/27/28");
-    b.print("  w1/w0 CW ID on/off (all CW reading)    z  set the clock to 00:00:00 by hand");
-    b.print("  id    identify an unknown beacon's mode: the next whole minute, every mode tried (id again stops)");
-    b.print("  r     turn the display picture upside down    (the touch screen's Menu button does most of this too)");
+    b.print("================================ Q65 receiver ================================");
+    row(b, "Mode", &format!("{}, search {:.0}-{:.0} Hz", st.mode(), st.fmin, st.fmax));
+    row(b, "Input", &format!("ADC{} ({})", st.adc, PIN_NAME[st.adc as usize]));
+    row(b, "Auto start", if st.auto { "on" } else { "off (g turns it on)" });
+    if st.expect.is_empty() {
+        row(b, "AP messages", "none in use");
+    } else {
+        for (i, e) in st.expect.iter().enumerate() {
+            row(b, if i == 0 { "AP messages" } else { "" }, &e.0);
+        }
+    }
+    row(b, "CW ID", if st.cw { "on" } else { "off" });
+    let (utc, gps_time, manual) = with_rx(|r| (r.clock.utc_us(now), r.gps.has_time(now), r.manual));
+    let mut c = String::new();
+    match utc {
+        Some(u) => {
+            let _ = hms(u, &mut c);
+            c.truncate(c.len() - 4);
+            c.push_str(if gps_time { " UTC from the GPS" } else if manual { " (set by hand)" } else { " UTC from the PC" });
+        }
+        None => c.push_str("not set (GPS, q65time.ps1 -Sync, or z)"),
+    }
+    row(b, "Clock", &c);
+    row(b, "Clock rate", &st.ppm.map_or(String::from("not measured yet"), |p| format!("{:+.2} ppm (kept in flash)", p)));
+    row(b, "SD card", sd_msg);
+    for (i, l) in gps_status(now).iter().enumerate() {
+        row(b, if i == 0 { "GPS" } else { "" }, l);
+    }
     if let Some(f) = last_fault() {
         b.print(&f);
     }
+    b.print("");
+    b.print("Mode");
+    row(b, "m30B", "Q65: period 15 / 30 / 60, submode A-E");
+    row(b, "mJT65B", "one-minute modes: JT4A-JT4G, JT65A-JT65C, PI4");
+    row(b, "f600 1800", "search range, Hz (lowest tone; JT65: the sync tone)");
+    b.print("AP (a priori) messages, Q65 only");
+    row(b, "xMSG", "use MSG, e.g. xCQ GB3MHZ JO02 (up to 3); x alone: use none");
+    row(b, "e", "list the messages kept in EXPECT.TXT on the card");
+    row(b, "e+MSG", "add MSG to the list");
+    row(b, "eN", "use / stop using message N");
+    row(b, "e-N", "delete message N");
+    b.print("Receiver");
+    row(b, "g", "go: decode every period, now and after every power-up");
+    row(b, "h", "halt, and no auto start");
+    row(b, "w1 / w0", "CW ID on / off");
+    row(b, "id", "identify an unknown beacon's mode (id again stops)");
+    row(b, "a0 / a1 / a2", "ADC input GPIO26 / GPIO27 / GPIO28");
+    row(b, "r", "turn the display upside down");
+    b.print("Clock");
+    row(b, "t", "show the time");
+    row(b, "z", "set the clock to 00:00:00 by hand");
+    row(b, "s / tU T", "PC sync (used by q65time.ps1)");
+    b.print("Audio and status");
+    row(b, "i", "status report");
+    row(b, "l", "level meter (Enter stops it)");
+    row(b, "d / di", "send the last capture / identify's capture over USB");
+    row(b, "ds", "save the last capture on the card as a WAV file");
+    b.print("");
+    b.print("Settings are kept in flash and apply from the next period.  Enter: this menu.");
 }
 
 fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
@@ -2754,7 +2793,9 @@ fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
         None => s.push_str("clock not synced"),
     }
     b.print(&s);
-    b.print(&gps_status(now));
+    for (i, l) in gps_status(now).iter().enumerate() {
+        b.print(&format!("{}{}", if i == 0 { "   GPS: " } else { "        " }, l));
+    }
     let w = wr();
     b.print(&format!(
         "   SD card: {}; longest block write {:.1} ms; errors {}{}",
@@ -2781,7 +2822,8 @@ fn status(b: &mut Board, st: &Settings, running: bool, sd_msg: &str) {
     ));
 }
 
-fn gps_status(now: u64) -> String {
+/// The GPS state in up to three short lines: NMEA, PPS, clock syncs.
+fn gps_status(now: u64) -> Vec<String> {
     let (g, ppm) = with_rx(|r| {
         let g = &r.gps;
         (
@@ -2791,30 +2833,33 @@ fn gps_status(now: u64) -> String {
     });
     let (baud, locked, lines, bad, rmc, fix, syncs, sync_at, last_err, worst) = g;
     let (edge, pps) = pps_edge(now);
-    let mut s = String::from("   GPS: ");
-    if !locked && lines == 0 {
-        let _ = write!(s, "no NMEA yet (trying {} baud)", baud);
+    if !locked && lines == 0 && pps == 0 {
+        return alloc::vec![format!("none seen (no NMEA at {} baud yet, no PPS)", baud)];
+    }
+    let mut v = Vec::new();
+    v.push(if !locked && lines == 0 {
+        format!("no NMEA yet (trying {} baud)", baud)
     } else {
-        let _ = write!(s, "{} baud, {} lines ({} bad), {} RMC, {}", baud, lines, bad, rmc, if fix { "fix" } else { "NO FIX" });
-    }
-    let _ = write!(s, "; PPS {} edges", pps);
-    if pps > 0 {
-        let _ = write!(s, " (last {:.1} s ago)", now.saturating_sub(edge) as f32 / 1e6);
-    }
-    if syncs > 0 {
-        let _ = write!(
-            s,
-            "; {} syncs, last {:.1} s ago, corrected {} us (worst {} us), rate {:+.3} ppm",
+        format!("{} baud, {} lines ({} bad), {} RMC, {}", baud, lines, bad, rmc, if fix { "fix" } else { "NO FIX" })
+    });
+    v.push(if pps > 0 {
+        format!("PPS: {} edges, last {:.1} s ago", pps, now.saturating_sub(edge) as f32 / 1e6)
+    } else {
+        String::from("PPS: no edges")
+    });
+    v.push(if syncs > 0 {
+        format!(
+            "{} syncs, last {:.1} s ago, corrected {} us (worst {}), {:+.3} ppm",
             syncs,
             now.saturating_sub(sync_at) as f32 / 1e6,
             last_err.map_or(String::from("-"), |e| format!("{}", e)),
             worst,
             ppm
-        );
+        )
     } else {
-        s.push_str("; not syncing the clock");
-    }
-    s
+        String::from("not syncing the clock")
+    });
+    v
 }
 
 /// The line for one decoded period.
@@ -3870,8 +3915,7 @@ fn main() -> ! {
             } else if cmd.is_empty() {
                 menu(&mut b, &st, &sd_msg);
             } else {
-                b.print(&format!("?? {}", cmd));
-                menu(&mut b, &st, &sd_msg);
+                b.print(&format!("?? {}  (press Enter for the menu)", cmd));
             }
             if lib_changed {
                 changed |= lib_apply(&mut st, &lib);
