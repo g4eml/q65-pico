@@ -1,5 +1,11 @@
 # q65-pico: A Beacon Decoder on the Raspberry Pi Pico 2
 
+> [!IMPORTANT]
+> **Want to build or use this decoder? Go to [RP2350_Beacon_Decoder](https://github.com/g4eml/RP2350_Beacon_Decoder).**
+> That repository has just what is needed to build the firmware, a simple README and the latest
+> `q65rx.uf2`. This one (q65-pico) is the development repository, with the tests, recordings and
+> history.
+
 ## A comment from a human... 
 This project was created using Claude.ai with a little help from Colin G4EML (currently actually writing these line of text.)  
 The code, documentation, test files etc. were all AI generated, so they may not be up to my usual standards!
